@@ -1,0 +1,175 @@
+// Database layer.
+// Production: Postgres via DATABASE_URL (Supabase pooled connection string).
+// Local dev only: if DATABASE_URL is absent, falls back to a local SQLite file
+// so the app can be tested without a database server. Production always uses Postgres.
+const path = require('path');
+
+const SCHEMA = 'qrord'; // own schema in Postgres so it never collides with other apps
+let pool = null;
+let sqlite = null;
+let mode = 'postgres';
+
+if (process.env.DATABASE_URL) {
+  const { Pool } = require('pg');
+  pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    ssl: process.env.DATABASE_URL.includes('localhost') ? false : { rejectUnauthorized: false },
+    max: 5,
+  });
+} else {
+  mode = 'sqlite';
+  const { DatabaseSync } = require('node:sqlite');
+  sqlite = new DatabaseSync(process.env.SQLITE_PATH || path.join(__dirname, 'local-dev.db'));
+  sqlite.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;');
+}
+
+function toSqlite(sql) {
+  return sql
+    .replaceAll(SCHEMA + '.', '')
+    .replace(/\$(\d+)/g, '?')
+    .replace(/SERIAL PRIMARY KEY/g, 'INTEGER PRIMARY KEY AUTOINCREMENT')
+    .replace(/TIMESTAMPTZ/g, 'TEXT')
+    .replace(/BOOLEAN/g, 'INTEGER')
+    .replace(/DEFAULT NOW\(\)/g, "DEFAULT (datetime('now'))")
+    .replace(/NOW\(\)/g, "datetime('now')")
+    .replace(/::int/g, '')
+    .replace(/::text/g, '');
+}
+
+async function query(sql, params = []) {
+  if (mode === 'postgres') {
+    const r = await pool.query(sql, params);
+    return r.rows;
+  }
+  const stmt = sqlite.prepare(toSqlite(sql));
+  // Expand $n placeholders (same $n may appear twice) into positional params.
+  const order = [...sql.matchAll(/\$(\d+)/g)].map((m) => params[Number(m[1]) - 1]);
+  const clean = (order.length ? order : params).map((p) => (typeof p === 'boolean' ? (p ? 1 : 0) : p));
+  if (/^\s*(SELECT|WITH)/i.test(sql) || /RETURNING/i.test(sql)) {
+    return stmt.all(...clean);
+  }
+  stmt.run(...clean);
+  return [];
+}
+
+// Run fn(q) inside a transaction. q(sql, params) -> rows.
+async function tx(fn) {
+  if (mode === 'postgres') {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const q = async (sql, params = []) => (await client.query(sql, params)).rows;
+      const out = await fn(q);
+      await client.query('COMMIT');
+      return out;
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
+  }
+  sqlite.exec('BEGIN IMMEDIATE');
+  try {
+    const out = await fn(query);
+    sqlite.exec('COMMIT');
+    return out;
+  } catch (e) {
+    try { sqlite.exec('ROLLBACK'); } catch {}
+    throw e;
+  }
+}
+
+const DDL = [
+  `CREATE TABLE IF NOT EXISTS ${SCHEMA}.restaurants (
+     id SERIAL PRIMARY KEY,
+     slug TEXT UNIQUE NOT NULL,
+     name TEXT NOT NULL,
+     owner_name TEXT NOT NULL DEFAULT '',
+     mobile TEXT UNIQUE NOT NULL,
+     password_hash TEXT NOT NULL,
+     monthly_price INTEGER NOT NULL DEFAULT 499,
+     status TEXT NOT NULL DEFAULT 'inactive',
+     paid_until TEXT,
+     is_demo INTEGER NOT NULL DEFAULT 0,
+     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+   )`,
+  `CREATE TABLE IF NOT EXISTS ${SCHEMA}.super_admins (
+     id SERIAL PRIMARY KEY,
+     username TEXT UNIQUE NOT NULL,
+     password_hash TEXT NOT NULL,
+     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+   )`,
+  `CREATE TABLE IF NOT EXISTS ${SCHEMA}.kitchen_users (
+     id SERIAL PRIMARY KEY,
+     restaurant_id INTEGER NOT NULL REFERENCES ${SCHEMA}.restaurants(id) ON DELETE CASCADE,
+     username TEXT UNIQUE NOT NULL,
+     password_hash TEXT NOT NULL,
+     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+   )`,
+  `CREATE TABLE IF NOT EXISTS ${SCHEMA}.menu_items (
+     id SERIAL PRIMARY KEY,
+     restaurant_id INTEGER NOT NULL REFERENCES ${SCHEMA}.restaurants(id) ON DELETE CASCADE,
+     name TEXT NOT NULL,
+     price INTEGER NOT NULL,
+     photo_url TEXT NOT NULL DEFAULT '',
+     stock INTEGER NOT NULL DEFAULT 0,
+     category TEXT NOT NULL DEFAULT 'Main Course',
+     veg INTEGER NOT NULL DEFAULT 1,
+     is_active INTEGER NOT NULL DEFAULT 1,
+     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+   )`,
+  `CREATE TABLE IF NOT EXISTS ${SCHEMA}.dining_tables (
+     id SERIAL PRIMARY KEY,
+     restaurant_id INTEGER NOT NULL REFERENCES ${SCHEMA}.restaurants(id) ON DELETE CASCADE,
+     label TEXT NOT NULL,
+     code TEXT UNIQUE NOT NULL,
+     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+   )`,
+  `CREATE TABLE IF NOT EXISTS ${SCHEMA}.orders (
+     id SERIAL PRIMARY KEY,
+     restaurant_id INTEGER NOT NULL REFERENCES ${SCHEMA}.restaurants(id) ON DELETE CASCADE,
+     table_id INTEGER,
+     table_label TEXT NOT NULL DEFAULT '',
+     status TEXT NOT NULL DEFAULT 'Placed',
+     note TEXT NOT NULL DEFAULT '',
+     total INTEGER NOT NULL DEFAULT 0,
+     device_id TEXT NOT NULL DEFAULT '',
+     reject_reason TEXT NOT NULL DEFAULT '',
+     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+   )`,
+  `CREATE TABLE IF NOT EXISTS ${SCHEMA}.order_items (
+     id SERIAL PRIMARY KEY,
+     order_id INTEGER NOT NULL REFERENCES ${SCHEMA}.orders(id) ON DELETE CASCADE,
+     item_id INTEGER,
+     name TEXT NOT NULL,
+     price INTEGER NOT NULL,
+     qty INTEGER NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS ${SCHEMA}.payments (
+     id SERIAL PRIMARY KEY,
+     restaurant_id INTEGER NOT NULL REFERENCES ${SCHEMA}.restaurants(id) ON DELETE CASCADE,
+     amount INTEGER NOT NULL,
+     months INTEGER NOT NULL DEFAULT 1,
+     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+   )`,
+  `CREATE TABLE IF NOT EXISTS ${SCHEMA}.settings (
+     key TEXT PRIMARY KEY,
+     value TEXT NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS ${SCHEMA}.login_attempts (
+     key TEXT PRIMARY KEY,
+     count INTEGER NOT NULL DEFAULT 0,
+     locked_until TEXT
+   )`,
+];
+
+async function initDb() {
+  if (mode === 'postgres') {
+    await pool.query(`CREATE SCHEMA IF NOT EXISTS ${SCHEMA}`);
+  }
+  for (const sql of DDL) await query(sql);
+}
+
+module.exports = { query, tx, initDb, mode, SCHEMA };

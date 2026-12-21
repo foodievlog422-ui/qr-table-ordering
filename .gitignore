@@ -1,0 +1,4 @@
+node_modules/
+local-dev.db
+local-dev.db-*
+.env

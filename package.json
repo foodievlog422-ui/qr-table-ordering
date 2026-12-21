@@ -1,0 +1,13 @@
+{
+  "name": "qr-table-ordering",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Multi-restaurant QR table-ordering SaaS",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "pg": "^8.13.1",
+    "qrcode": "^1.5.4"
+  }
+}
