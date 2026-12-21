@@ -13,16 +13,19 @@ if (process.env.DATABASE_URL) {
   const { Pool } = require('pg');
   pool = new Pool({
     connectionString: process.env.DATABASE_URL,
-    // TLS always on for hosted DB. Certificate verification can be enforced with
-    // DB_SSL_STRICT=1 once the provider CA chain is confirmed (Neon/Supabase poolers
-    // sometimes need their CA bundle); default keeps pooled connections working.
+    // TLS with certificate verification ON by default for hosted DB (Neon/Supabase
+    // pooled endpoints present publicly-trusted certs). DB_SSL_STRICT=0 is an
+    // emergency escape hatch only. NOTE: no `options` startup parameter — PgBouncer
+    // transaction pooling rejects unknown startup parameters and breaks every query.
     ssl: process.env.DATABASE_URL.includes('localhost') ? false
-      : { rejectUnauthorized: process.env.DB_SSL_STRICT === '1' },
+      : { rejectUnauthorized: process.env.DB_SSL_STRICT !== '0' },
     max: 5,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 10000,
-    options: '-c statement_timeout=15000',
   });
+} else if (process.env.NODE_ENV === 'production' || process.env.VERCEL) {
+  // Fail safely: never silently fall back to a local file DB in production.
+  throw new Error('DATABASE_URL env var is missing. Refusing to start in production.');
 } else {
   mode = 'sqlite';
   const { DatabaseSync } = require('node:sqlite');

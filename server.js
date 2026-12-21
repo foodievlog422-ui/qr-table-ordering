@@ -11,10 +11,10 @@ const S = 'qrord.';
 const PORT = process.env.PORT || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production' || !!process.env.VERCEL;
 let SESSION_SECRET = process.env.SESSION_SECRET;
-if (!SESSION_SECRET) {
-  // Never fall back to a known/guessable secret: use a random per-process one.
-  // (Sessions reset on restart until SESSION_SECRET is set in the host env.)
-  if (IS_PROD) console.error('WARNING: SESSION_SECRET env var is not set. Set it in Vercel before sharing links.');
+if (!SESSION_SECRET || SESSION_SECRET.length < 32) {
+  // Fail safely in production: no insecure fallback. Local dev gets a random
+  // per-process secret (sessions reset on restart).
+  if (IS_PROD) throw new Error('SESSION_SECRET env var missing or too short (min 32 chars). Refusing to start in production.');
   SESSION_SECRET = crypto.randomBytes(32).toString('hex');
 }
 
