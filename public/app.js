@@ -18,37 +18,67 @@ async function api(path, body) {
 window.addEventListener('offline', () => document.getElementById('offline').classList.remove('hidden'));
 window.addEventListener('online', () => { document.getElementById('offline').classList.add('hidden'); route(); });
 
+const brand = '<div class="brand">table<span>flow</span></div>';
 function topbar(title, sub, right = '') {
-  return `<div class="topbar"><div class="wrap"><div><h1>${esc(title)}</h1>${sub ? `<div class="sub">${esc(sub)}</div>` : ''}</div><div>${right}</div></div></div>`;
+  return `<div class="topbar"><div class="wrap"><div>${brand}<h1 style="margin-top:8px">${esc(title)}</h1>${sub ? `<div class="sub">${esc(sub)}</div>` : ''}</div><div>${right}</div></div></div>`;
 }
 function statusBadge(s) {
-  const cls = s === 'Served' || s === 'Ready' ? 'green' : s === 'Rejected' ? 'red' : s === 'Placed' ? 'amber' : '';
-  return `<span class="badge ${cls}">${esc(s)}</span>`;
+  const cls = s === 'Served' || s === 'Ready' ? 'green' : s === 'Rejected' ? 'red' : s === 'Placed' ? 'amber' : s === 'Preparing' ? 'blue' : '';
+  const label = s === 'Placed' ? 'New' : s;
+  return `<span class="badge ${cls}">${esc(label)}</span>`;
 }
 function orderCard(o, actions = '') {
   return `<div class="order-card ${o.status === 'Placed' ? 'new' : ''}">
-    <div class="spread"><strong>Order #${o.id} · ${esc(o.table_label)}</strong>${statusBadge(o.status)}</div>
-    <div class="muted">${fmtTime(o.created_at)} · Total ${rs(o.total)}</div>
-    <ul style="margin:8px 0 8px 18px">${(o.items || []).map((i) => `<li>${esc(i.name)} × ${i.qty} — ${rs(i.price * i.qty)}</li>`).join('')}</ul>
-    ${o.note ? `<div class="muted">Note: ${esc(o.note)}</div>` : ''}
-    ${o.reject_reason ? `<div class="muted">Reason: ${esc(o.reject_reason)}</div>` : ''}
+    <div class="spread"><span class="oid">Order #${o.id}</span>${statusBadge(o.status)}</div>
+    <div class="big-table">${esc(o.table_label)}</div>
+    <div class="time">${fmtTime(o.created_at)} · Total ${rs(o.total)}</div>
+    <hr>
+    ${(o.items || []).map((i) => `<div class="item-line"><span>${esc(i.name)}</span><b>× ${i.qty} · ${rs(i.price * i.qty)}</b></div>`).join('')}
+    ${o.note ? `<div class="note">Note: ${esc(o.note)}</div>` : ''}
+    ${o.reject_reason ? `<div class="note">Reason: ${esc(o.reject_reason)}</div>` : ''}
     ${actions}</div>`;
+}
+/* Portal shell with sidebar (owner / kitchen / super admin) */
+function shell({ restLabel, nav, profileName, profileSub, crumb, title, sub, right = '', body }) {
+  return `<div class="shell fade">
+    <aside class="sidebar">${brand}<div class="rest">${esc(restLabel)}</div>
+      <nav>${nav}</nav>
+      <div class="profile"><div class="avatar">👤</div><div><b>${esc(profileName)}</b><small>${esc(profileSub)}</small></div></div>
+    </aside>
+    <main class="main">
+      <div class="mobilebrand">${brand}<span>${right}</span></div>
+      <div class="crumb">tableflow / <b>${esc(crumb)}</b></div>
+      <div class="top"><div><h1>${esc(title)}</h1><p>${esc(sub)}</p></div><div class="row">${right}</div></div>
+      ${body}
+    </main>
+  </div>`;
+}
+function authShell(title, sub, inner) {
+  return `<div class="topbar"><div class="wrap">${brand}</div></div>
+  <div class="auth-wrap fade"><div class="auth-card">
+    <div class="kicker">${esc(sub)}</div>
+    <h2 style="font-size:22px;font-weight:850;margin:6px 0 14px">${esc(title)}</h2>
+    ${inner}
+  </div></div>`;
 }
 
 /* ---------------- HOME ---------------- */
 async function homePage() {
   let demo = null;
   try { demo = await api('/api/demo-info'); } catch {}
-  app.innerHTML = topbar('QR Table Ordering', 'Scan table QR · order from phone · order goes straight to kitchen') + `
+  app.innerHTML = `
+  <div class="topbar"><div class="wrap">${brand}<div class="row"><a class="btn secondary small" href="/owner">Owner login</a><a class="btn secondary small" href="/kitchen">Kitchen login</a></div></div></div>
+  <div class="hero-band fade"><div class="wrap">
+    <div class="kicker">QR table ordering</div>
+    <h1>Your table. Your favourites. <span>Ordered in seconds.</span></h1>
+    <p>Har table par QR code lagao. Customer scan karke khud order karega — koi app download nahi, koi login nahi. Order seedha kitchen me jayega, table number ke saath.</p>
+    <div class="row"><a class="btn" href="/join">Add your restaurant</a><a class="btn secondary" href="/owner">Owner login</a></div>
+  </div></div>
   <div class="wrap fade">
-    <div class="card"><h2>For restaurant owners</h2>
-      <p style="margin:10px 0">Har table par QR code lagao. Customer scan karke khud order karega — koi app download nahi, koi login nahi. Order seedha kitchen me jayega.</p>
-      <div class="row"><a class="btn" href="/join">Add your restaurant</a><a class="btn secondary" href="/owner">Owner login</a><a class="btn secondary" href="/kitchen">Kitchen login</a></div>
-    </div>
-    ${demo ? `<div class="card"><h2>Try the demo — ${esc(demo.name)}</h2>
-      <p class="muted" style="margin:8px 0">Customer bankar order karo, phir kitchen login karke order confirm karo.</p>
-      <div class="row">${demo.tables.map((t) => `<a class="btn secondary small" href="/t/${demo.slug}/${t.code}">${esc(t.label)} menu</a>`).join('')}</div>
-      <p style="margin-top:12px" class="muted">Demo owner login: mobile <strong>9000000001</strong> / password <strong>demo123</strong><br>
+    ${demo ? `<div class="panel"><div class="panelhead"><h2>Try the demo — ${esc(demo.name)}</h2><span class="live-pill">● DEMO LIVE</span></div>
+      <p class="muted" style="margin-bottom:12px">Customer bankar order karo, phir kitchen login karke order confirm karo.</p>
+      <div class="row">${demo.tables.map((t) => `<a class="btn secondary small" href="/t/${encodeURIComponent(demo.slug)}/${encodeURIComponent(t.code)}">${esc(t.label)} menu</a>`).join('')}</div>
+      <p style="margin-top:14px" class="muted">Demo owner login: mobile <strong>9000000001</strong> / password <strong>demo123</strong><br>
       Demo kitchen login: username <strong>demokitchen</strong> / password <strong>kitchen123</strong></p>
     </div>` : ''}
   </div>`;
@@ -58,34 +88,71 @@ async function homePage() {
 async function customerPage(slug, code) {
   let data;
   try { data = await api(`/api/menu/${encodeURIComponent(slug)}/${encodeURIComponent(code)}`); }
-  catch (e) { app.innerHTML = topbar('QR Table Ordering', '') + `<div class="wrap"><div class="error">${esc(e.message)}</div></div>`; return; }
+  catch (e) { app.innerHTML = topbar('Tableflow', '') + `<div class="wrap"><div class="error">${esc(e.message)}</div></div>`; return; }
   const cart = new Map();
   const deviceId = localStorage.getItem('qr_device') || (() => { const id = Math.random().toString(36).slice(2); localStorage.setItem('qr_device', id); return id; })();
   const lastOrderKey = `qr_last_order_${slug}_${code}`;
   const cats = [...new Set(data.items.map((i) => i.category))];
+  const catEmoji = (c) => /burger/i.test(c) ? '🍔' : /pizza/i.test(c) ? '🍕' : /biryani|rice/i.test(c) ? '🍛' : /south|dosa/i.test(c) ? '🥞' : /chinese|noodle/i.test(c) ? '🍜' : /beverage|drink|coffee/i.test(c) ? '🥤' : /dessert|sweet/i.test(c) ? '🍰' : /bread|naan/i.test(c) ? '🫓' : /starter/i.test(c) ? '🍢' : '🍽️';
+  let activeCat = 'All', vegOnly = false, searchQ = '';
   function cartCount() { let n = 0, total = 0; for (const [id, qty] of cart) { const it = data.items.find((i) => i.id === id); n += qty; total += it.price * qty; } return { n, total }; }
+  function dishHtml(i) {
+    const qty = cart.get(i.id) || 0;
+    const soldOut = Number(i.stock) <= 0;
+    return `<div class="dish">
+      <div class="info">
+        <div><span class="veg-dot ${Number(i.veg) ? '' : 'nonveg'}"></span><span class="muted" style="font-size:11px;font-weight:700">${esc(i.category)}</span></div>
+        <h3>${esc(i.name)}</h3>
+        <div class="desc">${soldOut ? '<span class="soldout">Sold out</span>' : 'Freshly prepared, just for you.'}</div>
+        <div class="price">${rs(i.price)}</div>
+      </div>
+      <div class="photo">
+        ${i.photo_url ? `<img class="pic" src="${esc(i.photo_url)}" alt="${esc(i.name)}">` : '<div class="pic" style="width:116px;height:100px;border-radius:12px;background:#f4eee9;display:grid;place-items:center;font-size:34px">🍽️</div>'}
+        ${!soldOut && data.open ? (qty === 0
+          ? `<button class="add-btn" data-inc="${i.id}">ADD +</button>`
+          : `<div class="qty-ctl"><button data-dec="${i.id}">−</button><strong id="qty-${i.id}">${qty}</strong><button data-inc="${i.id}">+</button></div>`) : ''}
+      </div>
+    </div>`;
+  }
   function render() {
     const { n, total } = cartCount();
-    app.innerHTML = topbar(data.restaurant.name, `Ordering for ${data.table.label} — no sign-up needed`) + `
-    <div class="wrap fade" style="padding-bottom:90px">
-      ${!data.open ? `<div class="error">Sorry, online ordering is paused for this restaurant right now. Please ask our staff.</div>` : ''}
-      <div id="lastOrder"></div>
-      ${cats.map((cat) => `<h2 class="cat-title">${esc(cat)}</h2><div class="grid">
-        ${data.items.filter((i) => i.category === cat).map((i) => `
-        <div class="menu-item">
-          ${i.photo_url ? `<img src="${esc(i.photo_url)}" alt="${esc(i.name)}">` : ''}
-          <div class="body">
-            <div><span class="veg-dot ${Number(i.veg) ? '' : 'nonveg'}"></span><strong>${esc(i.name)}</strong></div>
-            <div class="spread"><span class="price">${rs(i.price)}</span>
-            ${Number(i.stock) <= 0 ? '<span class="soldout">Sold Out</span>' : ''}</div>
-            ${Number(i.stock) > 0 && data.open ? `<div class="qty-row">
-              <button data-dec="${i.id}">−</button><strong id="qty-${i.id}">${cart.get(i.id) || 0}</strong><button data-inc="${i.id}">+</button>
-            </div>` : ''}
-          </div>
-        </div>`).join('')}
-      </div>`).join('')}
+    const visible = data.items.filter((i) =>
+      (activeCat === 'All' || i.category === activeCat) &&
+      (!vegOnly || Number(i.veg)) &&
+      (!searchQ || i.name.toLowerCase().includes(searchQ)));
+    const groups = activeCat === 'All' ? cats : [activeCat];
+    app.innerHTML = `<div class="cust fade">
+      <div class="cust-head">
+        <div class="spread"><div><div class="kicker">Welcome to</div><div class="name">${esc(data.restaurant.name)}</div></div>
+        <span class="table-pill">▦ ${esc(data.table.label)}</span></div>
+        <div class="search">⌕<input id="search" placeholder="What are you craving?" value="${esc(searchQ)}"></div>
+      </div>
+      <main>
+        ${!data.open ? `<div class="error">Sorry, online ordering is paused for this restaurant right now. Please ask our staff.</div>` : ''}
+        <div class="hero"><div><small>GOOD FOOD, GOOD MOOD</small><h2>Your table. Your favourites.</h2><p>Freshly prepared, just for you.</p></div><span class="hero-emoji">🍔</span></div>
+        <div id="lastOrder"></div>
+        <div class="heading">What are you craving?</div>
+        <div class="cats">
+          <button class="cat ${activeCat === 'All' ? 'active' : ''}" data-cat="All"><i>🍽️</i>All</button>
+          ${cats.map((c) => `<button class="cat ${activeCat === c ? 'active' : ''}" data-cat="${esc(c)}"><i>${catEmoji(c)}</i>${esc(c)}</button>`).join('')}
+        </div>
+        <div class="chips" style="margin-top:14px">
+          <button class="chip ${!vegOnly ? 'on' : ''}" id="chipAll">All items</button>
+          <button class="chip ${vegOnly ? 'on' : ''}" id="chipVeg">🟢 Veg only</button>
+        </div>
+        ${visible.length ? groups.map((cat) => {
+          const list = visible.filter((i) => i.category === cat);
+          return list.length ? `<div class="heading">${esc(cat)}</div>${list.map(dishHtml).join('')}` : '';
+        }).join('') : '<div class="empty" style="margin-top:18px">No dishes match. Try another search.</div>'}
+        <p class="muted" style="text-align:center;margin-top:22px">Powered by <strong>tableflow</strong></p>
+      </main>
     </div>
-    ${n ? `<div class="cartbar" id="cartbar"><span>${n} item${n > 1 ? 's' : ''} · ${rs(total)}</span><strong>View cart →</strong></div>` : ''}`;
+    ${n ? `<div class="cartbar"><button class="cart" id="cartbar"><span>${n} item${n > 1 ? 's' : ''} · ${rs(total)}</span><span>View cart →</span></button></div>` : ''}`;
+    const search = document.getElementById('search');
+    search.oninput = () => { searchQ = search.value.trim().toLowerCase(); const pos = search.selectionStart; render(); const s2 = document.getElementById('search'); s2.focus(); s2.setSelectionRange(pos, pos); };
+    app.querySelectorAll('[data-cat]').forEach((b) => b.onclick = () => { activeCat = b.dataset.cat; render(); });
+    document.getElementById('chipAll').onclick = () => { vegOnly = false; render(); };
+    document.getElementById('chipVeg').onclick = () => { vegOnly = true; render(); };
     app.querySelectorAll('[data-inc]').forEach((b) => b.onclick = () => {
       const id = Number(b.dataset.inc); const item = data.items.find((i) => i.id === id);
       const cur = cart.get(id) || 0;
@@ -108,7 +175,7 @@ async function customerPage(slug, code) {
     const box = document.getElementById('lastOrder');
     if (!id || !box) return;
     try {
-      const o = await api('/api/order-status/' + id);
+      const tok = localStorage.getItem(lastOrderKey + '_token') || ''; const o = await api('/api/order-status/' + id + (tok ? '?t=' + encodeURIComponent(tok) : ''));
       box.innerHTML = `<div class="card"><div class="spread"><strong>Your order #${o.id} · ${esc(o.tableLabel)}</strong>${statusBadge(o.status)}</div>
         <div class="muted">${o.items.map((i) => esc(i.name) + ' × ' + i.qty).join(', ')} · ${rs(o.total)}</div>
         ${o.status === 'Rejected' ? `<div class="error">Sorry, this order was rejected: ${esc(o.rejectReason)}</div>` : ''}
@@ -121,12 +188,12 @@ async function customerPage(slug, code) {
     sheet.className = 'sheet';
     sheet.innerHTML = `<div class="panel">
       <div class="spread"><h2>Your cart · ${esc(data.table.label)}</h2><button class="btn secondary small" id="closeCart">Close</button></div>
-      ${[...cart].map(([id, qty]) => { const i = data.items.find((x) => x.id === id); return `<div class="spread" style="padding:10px 0;border-bottom:1px solid #eee2cc"><span>${esc(i.name)} × ${qty}</span><strong>${rs(i.price * qty)}</strong></div>`; }).join('')}
+      ${[...cart].map(([id, qty]) => { const i = data.items.find((x) => x.id === id); return `<div class="spread" style="padding:10px 0;border-bottom:1px solid #eee"><span>${esc(i.name)} × ${qty}</span><strong>${rs(i.price * qty)}</strong></div>`; }).join('')}
       <div class="spread" style="padding:12px 0"><strong>Total</strong><strong>${rs(total)}</strong></div>
       <label>Note for kitchen (optional)</label>
       <textarea id="note" rows="2" placeholder="Less spicy, no onion…"></textarea>
       <div id="cartErr"></div>
-      <button class="btn" id="placeOrder" style="width:100%">Place order</button>
+      <button class="btn" id="placeOrder" style="width:100%;padding:15px;font-size:14.5px">Place order</button>
     </div>`;
     document.body.appendChild(sheet);
     sheet.querySelector('#closeCart').onclick = () => sheet.remove();
@@ -139,9 +206,9 @@ async function customerPage(slug, code) {
           note: sheet.querySelector('#note').value,
           items: [...cart].map(([itemId, qty]) => ({ itemId, qty })),
         });
-        localStorage.setItem(lastOrderKey, out.orderId);
+        localStorage.setItem(lastOrderKey, out.orderId); if (out.statusToken) localStorage.setItem(lastOrderKey + '_token', out.statusToken);
         sheet.remove();
-        location.href = '/order/' + out.orderId;
+        location.href = '/order/' + out.orderId + (out.statusToken ? '?t=' + encodeURIComponent(out.statusToken) : '');
       } catch (err) {
         sheet.querySelector('#cartErr').innerHTML = `<div class="error">${esc(err.message)}</div>`;
         e.target.disabled = false; e.target.textContent = 'Place order';
@@ -154,19 +221,20 @@ async function customerPage(slug, code) {
 async function orderStatusPage(id) {
   async function render() {
     try {
-      const o = await api('/api/order-status/' + id);
+      const tok = localStorage.getItem(lastOrderKey + '_token') || ''; const o = await api('/api/order-status/' + id + (tok ? '?t=' + encodeURIComponent(tok) : ''));
       const steps = ['Placed', 'Confirmed', 'Preparing', 'Ready', 'Served'];
       const idx = steps.indexOf(o.status);
-      app.innerHTML = topbar(o.restaurant, '') + `<div class="wrap fade">
+      app.innerHTML = `<div class="cust fade"><div class="cust-head"><div class="kicker">Welcome to</div><div class="name">${esc(o.restaurant)}</div></div><main>
         <div class="card" style="text-align:center">
-          ${o.status === 'Rejected' ? '<div class="success-check" style="background:#b23a2e">!</div>' : '<div class="success-check">✓</div>'}
+          ${o.status === 'Rejected' ? '<div class="success-check" style="background:var(--red)">!</div>' : '<div class="success-check">✓</div>'}
           <h2>${o.status === 'Rejected' ? 'Order rejected' : 'Order placed!'}</h2>
           <p style="margin:8px 0">Order <strong>#${o.id}</strong> · ${esc(o.tableLabel)} · ${rs(o.total)}</p>
           ${o.status === 'Rejected' ? `<div class="error">Reason: ${esc(o.rejectReason)}</div>`
             : `<div class="steps">${steps.map((s, i) => `<div class="${i <= idx ? 'done' : ''}"><div class="dot"></div>${s}</div>`).join('')}</div>
                <p class="muted">Status updates automatically. You can keep this page open.</p>`}
-          <ul style="text-align:left;margin:14px 0 14px 20px">${o.items.map((i) => `<li>${esc(i.name)} × ${i.qty} — ${rs(i.price * i.qty)}</li>`).join('')}</ul>
-        </div></div>`;
+          ${o.items.map((i) => `<div class="line"><span>${esc(i.name)} × ${i.qty}</span><strong>${rs(i.price * i.qty)}</strong></div>`).join('')}
+          <p class="muted" style="margin-top:16px">Powered by <strong>tableflow</strong></p>
+        </div></main></div>`;
       if (['Served', 'Rejected'].includes(o.status)) stopPoll();
     } catch (e) {
       app.innerHTML = topbar('Order', '') + `<div class="wrap"><div class="error">${esc(e.message)}</div></div>`;
@@ -179,17 +247,15 @@ async function orderStatusPage(id) {
 
 /* ---------------- JOIN / OWNER ---------------- */
 function joinPage() {
-  app.innerHTML = topbar('Add your restaurant', 'QR table ordering for your restaurant') + `
-  <div class="wrap fade"><div class="card" style="max-width:480px;margin:20px auto">
-    <h2>Create your account</h2><div id="err"></div>
+  app.innerHTML = authShell('Create your account', 'Add your restaurant', `
+    <div id="err"></div>
     <label>Restaurant name</label><input id="restaurantName">
     <label>Your name</label><input id="ownerName">
     <label>Mobile number (10 digit)</label><input id="mobile" inputmode="numeric" maxlength="10">
     <label>Password (6+ characters)</label><input id="password" type="password">
-    <button class="btn" id="go" style="width:100%">Create account</button>
-    <p class="muted" style="margin-top:12px">Already registered? <a href="/owner">Owner login</a></p>
-    <p class="muted">After signup, your restaurant stays inactive until your subscription is activated by us.</p>
-  </div></div>`;
+    <button class="btn" id="go" style="width:100%;padding:14px">Create account</button>
+    <p class="muted" style="margin-top:14px">Already registered? <a href="/owner">Owner login</a></p>
+    <p class="muted" style="margin-top:6px">After signup, your restaurant stays inactive until your subscription is activated by us.</p>`);
   document.getElementById('go').onclick = async () => {
     try {
       const out = await api('/api/owner/register', {
@@ -204,14 +270,12 @@ const v = (id) => document.getElementById(id).value.trim();
 async function ownerPage() {
   const me = await api('/api/me');
   if (me.role !== 'owner') {
-    app.innerHTML = topbar('Owner login', 'Restaurant admin panel') + `
-    <div class="wrap fade"><div class="card" style="max-width:420px;margin:20px auto">
-      <h2>Login</h2><div id="err"></div>
+    app.innerHTML = authShell('Owner login', 'Restaurant admin panel', `
+      <div id="err"></div>
       <label>Mobile number</label><input id="mobile" inputmode="numeric">
       <label>Password</label><input id="password" type="password">
-      <button class="btn" id="go" style="width:100%">Login</button>
-      <p class="muted" style="margin-top:12px">New restaurant? <a href="/join">Add your restaurant</a></p>
-    </div></div>`;
+      <button class="btn" id="go" style="width:100%;padding:14px">Login</button>
+      <p class="muted" style="margin-top:14px">New restaurant? <a href="/join">Add your restaurant</a></p>`);
     document.getElementById('go').onclick = async () => {
       try { await api('/api/owner/login', { mobile: v('mobile'), password: v('password') }); route(); }
       catch (e) { document.getElementById('err').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
@@ -219,36 +283,80 @@ async function ownerPage() {
     return;
   }
   const r = me.restaurant;
-  app.innerHTML = topbar(r.name, 'Admin panel', '<button class="btn secondary small" id="logout">Logout</button>') + `
-  <div class="wrap fade">
+  const navItems = [['overview', '▦ Overview'], ['orders', '▤ Orders'], ['menu', '☷ Menu management'], ['tables', '▦ Tables & QR codes'], ['kitchen', '♙ Kitchen staff']];
+  app.innerHTML = shell({
+    restLabel: r.name + ' · Owner',
+    nav: navItems.map(([t, label], i) => `<button class="nav ${i === 0 ? 'active' : ''}" data-tab="${t}">${label}</button>`).join(''),
+    profileName: r.owner_name || 'Restaurant Owner', profileSub: 'Owner account',
+    crumb: 'Owner', title: 'Overview', sub: "Here's what's happening at your restaurant.",
+    right: '<button class="btn secondary small" id="logout">Logout</button>',
+    body: `
     ${!r.active ? `<div class="error">Your subscription is not active yet, so customers cannot place orders. Monthly price: ${rs(r.monthly_price)}${r.paid_until ? ' · Paid until ' + esc(String(r.paid_until).slice(0, 10)) : ''}. Please contact us to activate.</div>`
       : `<div class="ok-msg">Subscription active · ${rs(r.monthly_price)}/month${r.paid_until ? ' · Paid until ' + esc(String(r.paid_until).slice(0, 10)) : ''}</div>`}
-    <div class="tabs">
-      <button data-tab="orders" class="on">Orders</button><button data-tab="menu">Menu items</button>
-      <button data-tab="tables">Tables & QR</button><button data-tab="kitchen">Kitchen logins</button>
-    </div>
-    <div id="tabBody"></div>
-  </div>`;
+    <div class="tabs" id="mobileTabs">${navItems.map(([t, label], i) => `<button data-tab="${t}" class="${i === 0 ? 'on' : ''}">${label.replace(/^\S+ /, '')}</button>`).join('')}</div>
+    <div id="tabBody"></div>`,
+  });
   document.getElementById('logout').onclick = async () => { await api('/api/logout', {}); route(); };
-  const tabs = app.querySelectorAll('[data-tab]');
-  tabs.forEach((b) => b.onclick = () => { tabs.forEach((x) => x.classList.remove('on')); b.classList.add('on'); stopPoll(); ownerTab(b.dataset.tab); });
-  ownerTab('orders');
+  const allTabBtns = app.querySelectorAll('[data-tab]');
+  const titles = { overview: ['Overview', "Here's what's happening at your restaurant."], orders: ['Orders', 'All orders from your tables.'], menu: ['Menu management', 'Items, prices, photos and stock.'], tables: ['Tables & QR codes', 'Each table has its own QR code and customer ordering link.'], kitchen: ['Kitchen staff', 'Create individual credentials for kitchen team members.'] };
+  allTabBtns.forEach((b) => b.onclick = () => {
+    allTabBtns.forEach((x) => { x.classList.toggle('active', x.dataset.tab === b.dataset.tab); x.classList.toggle('on', x.dataset.tab === b.dataset.tab); });
+    const h = app.querySelector('.main .top h1'), sub = app.querySelector('.main .top p');
+    if (h) h.textContent = titles[b.dataset.tab][0];
+    if (sub) sub.textContent = titles[b.dataset.tab][1];
+    stopPoll(); ownerTab(b.dataset.tab);
+  });
+  ownerTab('overview');
 }
 
 async function ownerTab(tab) {
   const box = document.getElementById('tabBody');
   box.innerHTML = '<div class="loading"><div class="spinner"></div></div>';
+  if (tab === 'overview') {
+    const [{ orders }, { items }] = await Promise.all([api('/api/owner/orders'), api('/api/owner/menu')]);
+    const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    const todayOrders = orders.filter((o) => new Date(o.created_at).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }) === today);
+    const revenue = todayOrders.filter((o) => o.status !== 'Rejected').reduce((sum, o) => sum + Number(o.total), 0);
+    const avg = todayOrders.length ? Math.round(revenue / todayOrders.length) : 0;
+    const activeNow = orders.filter((o) => !['Served', 'Rejected'].includes(o.status)).length;
+    box.innerHTML = `
+    <div class="stats">
+      <div class="stat"><small>Today's orders</small><strong>${todayOrders.length}</strong><span class="trend">Live overview</span></div>
+      <div class="stat"><small>Today's revenue</small><strong>${rs(revenue)}</strong><span class="trend">Excluding rejected</span></div>
+      <div class="stat"><small>Average order value</small><strong>${rs(avg)}</strong><span class="trend">Across today's orders</span></div>
+      <div class="stat"><small>Active orders now</small><strong>${activeNow}</strong><span class="trend">${items.length} menu items</span></div>
+    </div>
+    <div class="grid2">
+      <div class="panel"><div class="panelhead"><h2>Recent orders</h2></div>
+        ${orders.length ? `<div class="scroll"><table class="list"><tr><th>Order</th><th>Table</th><th>Amount</th><th>Status</th></tr>
+        ${orders.slice(0, 8).map((o) => `<tr><td><strong>#${o.id}</strong></td><td>${esc(o.table_label)}</td><td>${rs(o.total)}</td><td>${statusBadge(o.status)}</td></tr>`).join('')}</table></div>`
+        : '<p class="muted">No orders yet. Share your table QR codes to get started.</p>'}
+      </div>
+      <div class="panel"><div class="panelhead"><h2>Quick actions</h2></div>
+        <div class="quick">
+          <button data-go="menu">＋ Add menu item<span>Create a dish</span></button>
+          <button data-go="tables">▦ Manage tables<span>Tables and QR</span></button>
+          <button data-go="kitchen">♙ Add kitchen staff<span>Create login</span></button>
+          <button data-go="orders">▤ View orders<span>Order activity</span></button>
+        </div>
+      </div>
+    </div>`;
+    box.querySelectorAll('[data-go]').forEach((b) => b.onclick = () => {
+      const target = app.querySelector(`.sidebar [data-tab="${b.dataset.go}"]`) || app.querySelector(`[data-tab="${b.dataset.go}"]`);
+      if (target) target.click();
+    });
+  }
   if (tab === 'orders') {
     const render = async () => {
       const { orders } = await api('/api/owner/orders');
-      box.innerHTML = orders.length ? orders.map((o) => orderCard(o)).join('') : '<div class="card">No orders yet.</div>';
+      box.innerHTML = orders.length ? '<div class="orders-grid">' + orders.map((o) => orderCard(o)).join('') + '</div>' : '<div class="empty">No orders yet.</div>';
     };
     await render(); pollTimer = setInterval(render, 5000);
   }
   if (tab === 'menu') {
     const { items } = await api('/api/owner/menu');
     box.innerHTML = `
-    <div class="card"><h3>Add / edit item</h3><div id="err"></div>
+    <div class="panel"><div class="panelhead"><h2>Add / edit item</h2></div><div id="err"></div>
       <input type="hidden" id="itemId">
       <label>Item name</label><input id="name">
       <div class="row"><div style="flex:1"><label>Price (₹)</label><input id="price" type="number"></div>
@@ -259,8 +367,12 @@ async function ownerTab(tab) {
       <div id="photoPrev"></div>
       <button class="btn" id="saveItem">Save item</button>
     </div>
-    ${items.map((i) => `<div class="card spread"><span><span class="veg-dot ${Number(i.veg) ? '' : 'nonveg'}"></span><strong>${esc(i.name)}</strong> · ${rs(i.price)} · ${esc(i.category)} · stock ${i.stock}${Number(i.stock) <= 0 ? ' · <span class="soldout">Sold Out</span>' : ''}</span>
-      <span class="row"><button class="btn secondary small" data-edit="${i.id}">Edit</button><button class="btn danger small" data-del="${i.id}">Delete</button></span></div>`).join('')}`;
+    <div class="panel"><div class="panelhead"><h2>Menu items</h2><span class="muted">${items.length} items</span></div>
+    <div class="scroll"><table class="list"><tr><th>Item</th><th>Category</th><th>Price</th><th>Available qty</th><th>Visibility</th><th></th></tr>
+    ${items.map((i) => `<tr><td><span class="veg-dot ${Number(i.veg) ? '' : 'nonveg'}"></span><strong>${esc(i.name)}</strong></td><td>${esc(i.category)}</td><td>${rs(i.price)}</td><td>${i.stock}</td>
+      <td>${Number(i.stock) > 0 ? '<span class="badge green">Available</span>' : '<span class="badge red">Sold out</span>'}</td>
+      <td><span class="row"><button class="btn secondary small" data-edit="${i.id}">Edit</button><button class="btn danger small" data-del="${i.id}">Delete</button></span></td></tr>`).join('')}
+    </table></div></div>`;
     let photoData = '';
     document.getElementById('photo').onchange = (e) => {
       const file = e.target.files[0]; if (!file) return;
@@ -304,9 +416,9 @@ async function ownerTab(tab) {
     const { tables } = await api('/api/owner/tables');
     box.innerHTML = `
     <p class="muted">Each table QR has a permanent code. Renaming a table will not change its printed QR.</p>
-    <div class="card"><h3>Add table</h3><div class="row"><input id="newTable" placeholder="Table 7 / Window Seat" style="flex:1;margin:0">
+    <div class="panel"><div class="panelhead"><h2>Add table</h2></div><div class="row"><input id="newTable" placeholder="Table 7 / Window Seat" style="flex:1;margin:0">
       <button class="btn" id="addTable">Add</button></div></div>
-    <div class="grid">${tables.map((t) => `<div class="card" style="text-align:center">
+    <div class="cards">${tables.map((t) => `<div class="mini" style="text-align:center">
       <h3>${esc(t.label)}</h3>
       <img class="qr-img" src="${t.qr}" alt="QR for ${esc(t.label)}">
       <div class="muted" style="word-break:break-all">${esc(t.link)}</div>
@@ -332,13 +444,16 @@ async function ownerTab(tab) {
   if (tab === 'kitchen') {
     const { users } = await api('/api/owner/kitchen-users');
     box.innerHTML = `
-    <div class="card"><h3>Create kitchen login</h3><div id="err"></div>
+    <div class="panel"><div class="panelhead"><h2>Create kitchen login</h2></div><div id="err"></div>
       <label>Username</label><input id="kuser">
       <label>Password (6+ characters)</label><input id="kpass">
       <button class="btn" id="addK">Create login</button></div>
-    ${users.map((u) => `<div class="card spread"><strong>${esc(u.username)}</strong>
-      <span class="row"><button class="btn secondary small" data-reset="${u.id}">Reset password</button>
-      <button class="btn danger small" data-delk="${u.id}">Delete</button></span></div>`).join('') || '<div class="card">No kitchen logins yet.</div>'}`;
+    <div class="panel"><div class="panelhead"><h2>Kitchen staff accounts</h2></div>
+    ${users.length ? `<div class="scroll"><table class="list"><tr><th>Staff member</th><th>Username</th><th>Role</th><th>Account</th><th></th></tr>
+    ${users.map((u) => `<tr><td><strong>${esc(u.username)}</strong></td><td>${esc(u.username)}</td><td>Kitchen</td><td><span class="badge green">Active</span></td>
+      <td><span class="row"><button class="btn secondary small" data-reset="${u.id}">Reset password</button>
+      <button class="btn danger small" data-delk="${u.id}">Delete</button></span></td></tr>`).join('')}</table></div>`
+    : '<p class="muted">No kitchen logins yet.</p>'}</div>`;
     document.getElementById('addK').onclick = async () => {
       try { await api('/api/owner/kitchen-users/save', { username: v('kuser'), password: v('kpass') }); toast('Kitchen login created'); ownerTab('kitchen'); }
       catch (e) { document.getElementById('err').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
@@ -360,23 +475,26 @@ async function ownerTab(tab) {
 async function kitchenPage() {
   const me = await api('/api/me');
   if (!['kitchen', 'owner'].includes(me.role)) {
-    app.innerHTML = topbar('Kitchen login', 'See and confirm orders') + `
-    <div class="wrap fade"><div class="card" style="max-width:420px;margin:20px auto">
-      <h2>Login</h2><div id="err"></div>
+    app.innerHTML = authShell('Kitchen login', 'Kitchen portal', `
+      <div id="err"></div>
       <label>Username</label><input id="username">
       <label>Password</label><input id="password" type="password">
-      <button class="btn" id="go" style="width:100%">Login</button>
-    </div></div>`;
+      <button class="btn" id="go" style="width:100%;padding:14px">Login</button>`);
     document.getElementById('go').onclick = async () => {
       try { await api('/api/kitchen/login', { username: v('username'), password: v('password') }); route(); }
       catch (e) { document.getElementById('err').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
     };
     return;
   }
-  let soundOn = false, knownIds = new Set(), firstLoad = true;
-  app.innerHTML = topbar(me.restaurant.name + ' — Kitchen', 'New orders appear automatically',
-    `<span class="row"><button class="btn secondary small" id="soundBtn">Enable sound</button><button class="btn secondary small" id="logout">Logout</button></span>`) +
-    `<div class="wrap fade"><div id="orders"></div></div>`;
+  let soundOn = false, knownIds = new Set(), firstLoad = true, kFilter = 'All';
+  app.innerHTML = shell({
+    restLabel: me.restaurant.name,
+    nav: '<button class="nav active">▦ Orders</button>',
+    profileName: me.username || 'Kitchen Staff', profileSub: 'Kitchen portal',
+    crumb: 'Kitchen', title: 'Kitchen orders', sub: 'Review incoming orders and keep service moving.',
+    right: '<span class="live-pill">● LIVE BOARD</span><button class="btn secondary small" id="soundBtn">Enable sound</button><button class="btn secondary small" id="logout">Logout</button>',
+    body: '<div id="kstats"></div><div class="tabs" id="kTabs"></div><div id="orders"></div>',
+  });
   document.getElementById('logout').onclick = async () => { await api('/api/logout', {}); route(); };
   document.getElementById('soundBtn').onclick = (e) => { soundOn = true; e.target.textContent = 'Sound on ✓'; beep(); };
   function beep() {
@@ -395,13 +513,24 @@ async function kitchenPage() {
       const newOnes = orders.filter((o) => o.status === 'Placed' && !knownIds.has(o.id));
       if (!firstLoad && newOnes.length) { beep(); toast('New order from ' + newOnes[0].table_label); }
       knownIds = new Set(orders.map((o) => o.id)); firstLoad = false;
-      document.getElementById('orders').innerHTML = orders.length ? orders.map((o) => {
+      const count = (st) => orders.filter((o) => o.status === st).length;
+      document.getElementById('kstats').innerHTML = `<div class="stats three">
+        <div class="stat"><small>New orders</small><strong>${count('Placed')}</strong></div>
+        <div class="stat"><small>Preparing</small><strong>${count('Confirmed') + count('Preparing')}</strong></div>
+        <div class="stat"><small>Ready to serve</small><strong>${count('Ready')}</strong></div></div>`;
+      const filters = ['All', 'Placed', 'Preparing', 'Ready'];
+      const filterLabel = { All: 'All orders', Placed: 'New', Preparing: 'Preparing', Ready: 'Ready' };
+      document.getElementById('kTabs').innerHTML = filters.map((f) =>
+        `<button data-kfilter="${f}" class="${kFilter === f ? 'on' : ''}">${filterLabel[f]}</button>`).join('');
+      app.querySelectorAll('[data-kfilter]').forEach((b) => b.onclick = () => { kFilter = b.dataset.kfilter; render(); });
+      const shown = orders.filter((o) => kFilter === 'All' || o.status === kFilter || (kFilter === 'Preparing' && o.status === 'Confirmed'));
+      document.getElementById('orders').innerHTML = shown.length ? '<div class="orders-grid">' + shown.map((o) => {
         const next = nextBtn[o.status];
-        return orderCard(o, `<div class="row" style="margin-top:10px">
-          ${next ? `<button class="btn small" data-status="${next[0]}" data-id="${o.id}">${next[1]}</button>` : ''}
+        return orderCard(o, `<div class="actions">
+          ${next ? `<button class="btn ${next[0] === 'Served' ? 'green' : 'dark'} small" data-status="${next[0]}" data-id="${o.id}">${next[1]}</button>` : ''}
           ${o.status === 'Placed' ? `<button class="btn danger small" data-reject="${o.id}">Reject</button>` : ''}
         </div>`);
-      }).join('') : '<div class="card">No active orders. New orders will appear here automatically.</div>';
+      }).join('') + '</div>' : '<div class="empty">No active orders here. New orders will appear automatically.</div>';
       app.querySelectorAll('[data-status]').forEach((b) => b.onclick = async () => {
         await api('/api/kitchen/order-status', { orderId: Number(b.dataset.id), status: b.dataset.status }); render();
       });
@@ -422,14 +551,11 @@ async function kitchenPage() {
 async function superPage() {
   const st = await api('/api/superadmin/status');
   if (st.setupNeeded) {
-    app.innerHTML = topbar('Super Admin setup', 'One-time setup — only for the system owner') + `
-    <div class="wrap fade"><div class="card" style="max-width:420px;margin:20px auto">
-      <h2>Create your Super Admin account</h2>
-      <p class="muted" style="margin:8px 0">This can be done only once. Do it now, before sharing any link.</p><div id="err"></div>
+    app.innerHTML = authShell('Create your Super Admin account', 'One-time setup — system owner only', `
+      <p class="muted" style="margin-bottom:12px">This can be done only once. Do it now, before sharing any link.</p><div id="err"></div>
       <label>Username</label><input id="username">
       <label>Password (8+ characters)</label><input id="password" type="password">
-      <button class="btn" id="go" style="width:100%">Create account</button>
-    </div></div>`;
+      <button class="btn" id="go" style="width:100%;padding:14px">Create account</button>`);
     document.getElementById('go').onclick = async () => {
       try { await api('/api/superadmin/setup', { username: v('username'), password: v('password') }); route(); }
       catch (e) { document.getElementById('err').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
@@ -437,13 +563,11 @@ async function superPage() {
     return;
   }
   if (!st.loggedIn) {
-    app.innerHTML = topbar('Super Admin', 'System owner dashboard') + `
-    <div class="wrap fade"><div class="card" style="max-width:420px;margin:20px auto">
-      <h2>Login</h2><div id="err"></div>
+    app.innerHTML = authShell('Super Admin login', 'System owner dashboard', `
+      <div id="err"></div>
       <label>Username</label><input id="username">
       <label>Password</label><input id="password" type="password">
-      <button class="btn" id="go" style="width:100%">Login</button>
-    </div></div>`;
+      <button class="btn" id="go" style="width:100%;padding:14px">Login</button>`);
     document.getElementById('go').onclick = async () => {
       try { await api('/api/superadmin/login', { username: v('username'), password: v('password') }); route(); }
       catch (e) { document.getElementById('err').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
@@ -452,20 +576,30 @@ async function superPage() {
   }
   const data = await api('/api/superadmin/restaurants');
   const totalCollected = data.restaurants.reduce((s, r) => s + r.collected, 0);
-  app.innerHTML = topbar('Super Admin Dashboard', 'All restaurants · subscriptions · owner link',
-    '<button class="btn secondary small" id="logout">Logout</button>') + `
-  <div class="wrap fade">
-    <div class="card"><h3>Restaurant owner signup link</h3>
+  app.innerHTML = shell({
+    restLabel: 'System owner',
+    nav: '<button class="nav active">▦ Restaurants</button>',
+    profileName: 'Super Admin', profileSub: 'Owner account',
+    crumb: 'Super Admin', title: 'Super Admin Dashboard', sub: 'All restaurants · subscriptions · owner link',
+    right: '<button class="btn secondary small" id="logout">Logout</button>',
+    body: `
+    <div class="stats">
+      <div class="stat"><small>Restaurants</small><strong>${data.restaurants.length}</strong><span class="trend">Total registered</span></div>
+      <div class="stat"><small>Active subscriptions</small><strong>${data.restaurants.filter((r) => r.active).length}</strong><span class="trend">Ordering open</span></div>
+      <div class="stat"><small>Total orders</small><strong>${data.restaurants.reduce((sum, r) => sum + r.orderCount, 0)}</strong><span class="trend">All restaurants</span></div>
+      <div class="stat"><small>Collected</small><strong>${rs(totalCollected)}</strong><span class="trend">Subscription payments</span></div>
+    </div>
+    <div class="panel"><div class="panelhead"><h2>Restaurant owner signup link</h2></div>
       <p class="muted" style="margin:6px 0">Ye link restaurant owners ko bhejo. Isse woh apna restaurant add karke QR banayenge aur admin/kitchen khud handle karenge.</p>
       <div class="row"><input id="joinLink" value="${esc(data.joinLink)}" readonly style="flex:1;margin:0">
       <button class="btn" id="copyLink">Copy link</button></div>
     </div>
-    <div class="card spread"><span><strong>${data.restaurants.length}</strong> restaurants · <strong>${data.restaurants.filter((r) => r.active).length}</strong> active · Collected <strong>${rs(totalCollected)}</strong></span>
+    <div class="panel spread"><span><strong>${data.restaurants.length}</strong> restaurants · <strong>${data.restaurants.filter((r) => r.active).length}</strong> active · Collected <strong>${rs(totalCollected)}</strong></span>
       <span class="row"><label>Default price for new restaurants (₹/month)</label>
       <input id="defaultPrice" type="number" value="${data.defaultPrice}" style="width:110px;margin:0">
       <button class="btn small" id="saveDefault">Save</button></span>
     </div>
-    ${data.restaurants.map((r) => `<div class="card">
+    ${data.restaurants.map((r) => `<div class="panel">
       <div class="spread"><h3>${esc(r.name)} ${r.is_demo ? '<span class="badge">Demo</span>' : ''}</h3>
         ${r.active ? '<span class="badge green">Active</span>' : '<span class="badge red">Inactive / expired</span>'}</div>
       <div class="muted">${esc(r.owner_name)} · ${esc(r.mobile)} · /t/${esc(r.slug)}/… · ${r.orderCount} orders · Sales ${rs(r.sales)} · Collected ${rs(r.collected)}</div>
@@ -481,7 +615,8 @@ async function superPage() {
       </div>
       <div id="detail-${r.id}"></div>
     </div>`).join('')}
-  </div>`;
+    `,
+  });
   document.getElementById('logout').onclick = async () => { await api('/api/logout', {}); route(); };
   document.getElementById('copyLink').onclick = async () => {
     const input = document.getElementById('joinLink');
@@ -509,7 +644,7 @@ async function superPage() {
   app.querySelectorAll('[data-detail]').forEach((b) => b.onclick = async () => {
     const d = await api('/api/superadmin/restaurant/detail?id=' + b.dataset.detail);
     document.getElementById('detail-' + b.dataset.detail).innerHTML = `
-      <hr style="margin:14px 0;border:0;border-top:1px solid #eee2cc">
+      <hr style="margin:14px 0;border:0;border-top:1px solid #eee">
       <p><strong>Tables:</strong> ${d.tables.map((t) => esc(t.label) + ' (' + esc(t.code) + ')').join(', ') || 'none'}</p>
       <p style="margin:6px 0"><strong>Menu:</strong> ${d.items.map((i) => esc(i.name) + ' ' + rs(i.price)).join(', ') || 'empty'}</p>
       <p><strong>Payments:</strong> ${d.payments.map((p) => rs(p.amount) + ' · ' + fmtTime(p.created_at)).join(' | ') || 'none recorded'}</p>
@@ -530,6 +665,6 @@ function route() {
   if (path === '/superadmin') return superPage();
   if ((m = path.match(/^\/t\/([^/]+)\/([^/]+)$/))) return customerPage(decodeURIComponent(m[1]), decodeURIComponent(m[2]));
   if ((m = path.match(/^\/order\/(\d+)$/))) return orderStatusPage(m[1]);
-  app.innerHTML = topbar('QR Table Ordering', '') + '<div class="wrap"><div class="error">Page not found.</div></div>';
+  app.innerHTML = topbar('Tableflow', '') + '<div class="wrap"><div class="error">Page not found.</div></div>';
 }
 route();

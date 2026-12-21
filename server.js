@@ -12,8 +12,10 @@ const PORT = process.env.PORT || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production' || !!process.env.VERCEL;
 let SESSION_SECRET = process.env.SESSION_SECRET;
 if (!SESSION_SECRET) {
+  // Never fall back to a known/guessable secret: use a random per-process one.
+  // (Sessions reset on restart until SESSION_SECRET is set in the host env.)
   if (IS_PROD) console.error('WARNING: SESSION_SECRET env var is not set. Set it in Vercel before sharing links.');
-  SESSION_SECRET = 'dev-only-secret-change-me';
+  SESSION_SECRET = crypto.randomBytes(32).toString('hex');
 }
 
 /* ---------------- helpers ---------------- */
@@ -29,11 +31,16 @@ function hashPassword(pw) {
   const hash = crypto.scryptSync(String(pw), salt, 64).toString('hex');
   return salt + ':' + hash;
 }
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a)), bb = Buffer.from(String(b));
+  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
 function verifyPassword(pw, stored) {
   if (!stored || !stored.includes(':')) return false;
   const [salt, hash] = stored.split(':');
+  if (!salt || !hash) return false;
   const test = crypto.scryptSync(String(pw), salt, 64).toString('hex');
-  return crypto.timingSafeEqual(Buffer.from(hash), Buffer.from(test));
+  return safeEqual(hash, test);
 }
 function signToken(payload) {
   const body = Buffer.from(JSON.stringify({ ...payload, exp: Date.now() + 7 * 24 * 3600 * 1000 })).toString('base64url');
@@ -47,7 +54,7 @@ function readToken(req) {
   const [body, sig] = decodeURIComponent(m[1]).split('.');
   if (!body || !sig) return null;
   const expect = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
-  if (sig !== expect) return null;
+  if (!safeEqual(sig, expect)) return null;
   try {
     const p = JSON.parse(Buffer.from(body, 'base64url').toString());
     if (p.exp < Date.now()) return null;
@@ -55,7 +62,10 @@ function readToken(req) {
   } catch { return null; }
 }
 function setSession(res, payload) {
-  res.setHeader('Set-Cookie', `qr_session=${encodeURIComponent(signToken(payload))}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 3600}`);
+  res.setHeader('Set-Cookie', `qr_session=${encodeURIComponent(signToken(payload))}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 3600}${IS_PROD ? '; Secure' : ''}`);
+}
+function orderStatusToken(orderId) {
+  return crypto.createHmac('sha256', SESSION_SECRET).update('order-status:' + orderId).digest('base64url');
 }
 function randomCode(len = 8) {
   const chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
@@ -76,6 +86,17 @@ function publicOrigin(req) {
   if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/$/, '');
   const proto = req.headers['x-forwarded-proto'] || 'http';
   return `${proto}://${req.headers.host}`;
+}
+function securityHeaders(res) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Content-Security-Policy',
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+    "img-src 'self' data: https:; connect-src 'self'; font-src 'self'; " +
+    "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'");
+  if (IS_PROD) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
 }
 function sendJson(res, code, obj) {
   const body = JSON.stringify(obj);
@@ -240,7 +261,7 @@ async function api(req, res, url) {
           await q(`INSERT INTO ${S}order_items (order_id,item_id,name,price,qty) VALUES ($1,$2,$3,$4,$5)`,
             [o[0].id, l.itemId, l.name, l.price, l.qty]);
         }
-        return { orderId: o[0].id, total, tableLabel: t.label };
+        return { orderId: o[0].id, total, tableLabel: t.label, statusToken: orderStatusToken(o[0].id) };
       });
       return sendJson(res, 200, result);
     } catch (e) {
@@ -252,6 +273,12 @@ async function api(req, res, url) {
   if (m && method === 'GET') {
     const o = (await query(`SELECT o.*, r.name AS restaurant_name FROM ${S}orders o JOIN ${S}restaurants r ON r.id=o.restaurant_id WHERE o.id=$1`, [m[1]]))[0];
     if (!o) return sendJson(res, 404, { error: 'Order not found' });
+    // Only the customer who placed it (signed token) or that restaurant's staff may view it.
+    const tok = url.searchParams.get('t') || '';
+    const staffOk = auth && (auth.role === 'superadmin' || auth.restaurantId === o.restaurant_id);
+    if (!staffOk && !safeEqual(tok, orderStatusToken(o.id))) {
+      return sendJson(res, 403, { error: 'This order link is private. Please open it from the phone that placed the order.' });
+    }
     const items = await query(`SELECT name,price,qty FROM ${S}order_items WHERE order_id=$1`, [o.id]);
     return sendJson(res, 200, { id: o.id, status: o.status, total: o.total, tableLabel: o.table_label, rejectReason: o.reject_reason, restaurant: o.restaurant_name, items, createdAt: o.created_at });
   }
@@ -259,6 +286,9 @@ async function api(req, res, url) {
   /* ---- owner register / login ---- */
   if (p === '/api/owner/register' && method === 'POST') {
     const { restaurantName, ownerName, mobile, password } = body;
+    if (String(restaurantName || '').length > 80 || String(ownerName || '').length > 60 || String(password || '').length > 200) {
+      return sendJson(res, 400, { error: 'Name or password is too long' });
+    }
     if (!restaurantName || !ownerName || !/^\d{10}$/.test(String(mobile || '')) || String(password || '').length < 6) {
       return sendJson(res, 400, { error: 'Fill restaurant name, your name, 10-digit mobile and a password of 6+ characters.' });
     }
@@ -296,7 +326,7 @@ async function api(req, res, url) {
     return sendJson(res, 200, { ok: true });
   }
   if (p === '/api/logout' && method === 'POST') {
-    res.setHeader('Set-Cookie', 'qr_session=; Path=/; HttpOnly; Max-Age=0');
+    res.setHeader('Set-Cookie', `qr_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${IS_PROD ? '; Secure' : ''}`);
     return sendJson(res, 200, { ok: true });
   }
   if (p === '/api/me' && method === 'GET') {
@@ -317,7 +347,11 @@ async function api(req, res, url) {
     if (p === '/api/owner/menu/save' && method === 'POST') {
       const { id, name, price, photoUrl, stock, category, veg } = body;
       if (!name || !(parseInt(price) > 0)) return sendJson(res, 400, { error: 'Item name and price are required' });
+      if (String(name).length > 120 || String(category || '').length > 60) return sendJson(res, 400, { error: 'Item name or category is too long' });
       if (photoUrl && String(photoUrl).length > 800000) return sendJson(res, 400, { error: 'Photo is too large' });
+      if (photoUrl && !/^(\/img\/|data:image\/(png|jpeg|jpg|webp|gif);base64,|https:\/\/)/.test(String(photoUrl))) {
+        return sendJson(res, 400, { error: 'Photo must be an uploaded image or an https image link' });
+      }
       if (id) {
         await query(`UPDATE ${S}menu_items SET name=$1,price=$2,photo_url=$3,stock=$4,category=$5,veg=$6 WHERE id=$7 AND restaurant_id=$8`,
           [name, parseInt(price), photoUrl || '', Math.max(0, parseInt(stock) || 0), category || 'Main Course', veg ? 1 : 0, id, rid]);
@@ -343,7 +377,7 @@ async function api(req, res, url) {
       return sendJson(res, 200, { tables: out });
     }
     if (p === '/api/owner/tables/save' && method === 'POST') {
-      if (!body.label) return sendJson(res, 400, { error: 'Table name required' });
+      if (!body.label || String(body.label).length > 60) return sendJson(res, 400, { error: 'Table name required (max 60 characters)' });
       if (body.id) {
         // rename changes label only — permanent code never changes
         await query(`UPDATE ${S}dining_tables SET label=$1 WHERE id=$2 AND restaurant_id=$3`, [body.label, body.id, rid]);
@@ -368,7 +402,7 @@ async function api(req, res, url) {
         if (String(password || '').length < 6) return sendJson(res, 400, { error: 'Password must be 6+ characters' });
         await query(`UPDATE ${S}kitchen_users SET password_hash=$1 WHERE id=$2 AND restaurant_id=$3`, [hashPassword(password), id, rid]);
       } else {
-        if (!username || String(password || '').length < 6) return sendJson(res, 400, { error: 'Username and password (6+) required' });
+        if (!username || String(username).length > 40 || String(password || '').length < 6 || String(password).length > 200) return sendJson(res, 400, { error: 'Username and password (6+) required' });
         const dup = await query(`SELECT id FROM ${S}kitchen_users WHERE username=$1`, [username]);
         if (dup[0]) return sendJson(res, 409, { error: 'This kitchen username is already taken. Choose another.' });
         await query(`INSERT INTO ${S}kitchen_users (restaurant_id,username,password_hash) VALUES ($1,$2,$3)`, [rid, username, hashPassword(password)]);
@@ -507,15 +541,29 @@ async function api(req, res, url) {
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.ico': 'image/x-icon' };
 const server = http.createServer(async (req, res) => {
   try {
+    securityHeaders(res);
     await ensureInit();
     const url = new URL(req.url, 'http://localhost');
+    if (req.method === 'POST' && url.pathname.startsWith('/api/')) {
+      const origin = req.headers.origin;
+      if (origin) {
+        let originHost = null;
+        try { originHost = new URL(origin).host; } catch {}
+        if (originHost !== req.headers.host) return sendJson(res, 403, { error: 'Cross-site request blocked' });
+      }
+    }
     if (url.pathname.startsWith('/api/')) return await api(req, res, url);
     const pub = path.join(__dirname, 'public');
-    let file = path.join(pub, url.pathname === '/' ? 'index.html' : url.pathname);
-    if (!file.startsWith(pub) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+    let pathname = '/';
+    try { pathname = decodeURIComponent(url.pathname); } catch { pathname = '/'; }
+    let file = path.join(pub, pathname === '/' ? 'index.html' : pathname);
+    if (!(file === pub || file.startsWith(pub + path.sep)) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
       file = path.join(pub, 'index.html'); // SPA fallback for /t/..., /owner, /kitchen, /superadmin, /join
     }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' });
+    res.writeHead(200, {
+      'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
+      'Cache-Control': 'no-cache',
+    });
     fs.createReadStream(file).pipe(res);
   } catch (e) {
     console.error(e);
