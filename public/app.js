@@ -9,11 +9,48 @@ function toast(msg) {
   el.textContent = msg; el.classList.remove('hidden');
   setTimeout(() => el.classList.add('hidden'), 2600);
 }
-async function api(path, body) {
-  const r = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) { const e = new Error(data.error || 'Something went wrong'); e.data = data; throw e; }
-  return data;
+const inFlightGets = new Map();
+async function api(path, body, timeoutMs = 15000) {
+  if (!body && inFlightGets.has(path)) return inFlightGets.get(path); // dedupe identical GETs
+  const run = (async () => {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), timeoutMs);
+    try {
+      const r = await fetch(path, body
+        ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctl.signal }
+        : { signal: ctl.signal });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) { const e = new Error(data.error || 'Something went wrong'); e.data = data; throw e; }
+      return data;
+    } catch (e) {
+      if (e.name === 'AbortError') throw new Error('Network slow hai. Dobara try karo.');
+      throw e;
+    } finally { clearTimeout(timer); }
+  })();
+  if (!body) { inFlightGets.set(path, run); run.finally(() => inFlightGets.delete(path)).catch(() => {}); }
+  return run;
+}
+// Button busy state: immediate feedback, disable only this button, always restore.
+async function withBusy(btn, fn) {
+  if (!btn || btn.disabled) return;
+  const old = btn.textContent;
+  btn.disabled = true; btn.classList.add('busy'); btn.textContent = 'Please wait…';
+  try { return await fn(); }
+  finally { btn.disabled = false; btn.classList.remove('busy'); btn.textContent = old; }
+}
+// Polling helper: no overlap, pause when tab hidden, skip while user is typing/modal open.
+function startPoll(fn, ms) {
+  let running = false;
+  const tick = async () => {
+    if (running || document.hidden) return;
+    const ae = document.activeElement;
+    if (ae && /INPUT|TEXTAREA|SELECT/.test(ae.tagName)) return;
+    if (document.querySelector('.sheet')) return;
+    running = true;
+    try { await fn(); } catch {} finally { running = false; }
+  };
+  pollTimer = setInterval(tick, ms);
+  return tick;
 }
 window.addEventListener('offline', () => document.getElementById('offline').classList.remove('hidden'));
 window.addEventListener('online', () => { document.getElementById('offline').classList.add('hidden'); route(); });
@@ -78,8 +115,7 @@ async function homePage() {
     ${demo ? `<div class="panel"><div class="panelhead"><h2>Try the demo — ${esc(demo.name)}</h2><span class="live-pill">● DEMO LIVE</span></div>
       <p class="muted" style="margin-bottom:12px">Customer bankar order karo, phir kitchen login karke order confirm karo.</p>
       <div class="row">${demo.tables.map((t) => `<a class="btn secondary small" href="/t/${encodeURIComponent(demo.slug)}/${encodeURIComponent(t.code)}">${esc(t.label)} menu</a>`).join('')}</div>
-      <p style="margin-top:14px" class="muted">Demo owner login: mobile <strong>9000000001</strong> / password <strong>demo123</strong><br>
-      Demo kitchen login: username <strong>demokitchen</strong> / password <strong>kitchen123</strong></p>
+      <p style="margin-top:14px" class="muted">Customer demo hai — table menu kholkar order try karo. Owner/kitchen demo login production me band hai.</p>
     </div>` : ''}
   </div>`;
 }
@@ -107,7 +143,7 @@ async function customerPage(slug, code) {
         <div class="price">${rs(i.price)}</div>
       </div>
       <div class="photo">
-        ${i.photo_url ? `<img class="pic" src="${esc(i.photo_url)}" alt="${esc(i.name)}">` : '<div class="pic" style="width:116px;height:100px;border-radius:12px;background:#f4eee9;display:grid;place-items:center;font-size:34px">🍽️</div>'}
+        ${i.photo_url ? `<img class="pic" loading="lazy" src="${esc(i.photo_url)}" alt="${esc(i.name)}">` : '<div class="pic" style="width:116px;height:100px;border-radius:12px;background:#f4eee9;display:grid;place-items:center;font-size:34px">🍽️</div>'}
         ${!soldOut && data.open ? (qty === 0
           ? `<button class="add-btn" data-inc="${i.id}">ADD +</button>`
           : `<div class="qty-ctl"><button data-dec="${i.id}">−</button><strong id="qty-${i.id}">${qty}</strong><button data-inc="${i.id}">+</button></div>`) : ''}
@@ -149,7 +185,8 @@ async function customerPage(slug, code) {
     </div>
     ${n ? `<div class="cartbar"><button class="cart" id="cartbar"><span>${n} item${n > 1 ? 's' : ''} · ${rs(total)}</span><span>View cart →</span></button></div>` : ''}`;
     const search = document.getElementById('search');
-    search.oninput = () => { searchQ = search.value.trim().toLowerCase(); const pos = search.selectionStart; render(); const s2 = document.getElementById('search'); s2.focus(); s2.setSelectionRange(pos, pos); };
+    let searchTimer = null;
+    search.oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { searchQ = search.value.trim().toLowerCase(); const pos = search.selectionStart; render(); const s2 = document.getElementById('search'); if (s2) { s2.focus(); s2.setSelectionRange(pos, pos); } }, 180); };
     app.querySelectorAll('[data-cat]').forEach((b) => b.onclick = () => { activeCat = b.dataset.cat; render(); });
     document.getElementById('chipAll').onclick = () => { vegOnly = false; render(); };
     document.getElementById('chipVeg').onclick = () => { vegOnly = true; render(); };
@@ -244,7 +281,7 @@ async function orderStatusPage(id) {
     }
   }
   await render();
-  pollTimer = setInterval(render, 3000);
+  startPoll(render, 4000);
 }
 
 /* ---------------- JOIN / OWNER ---------------- */
@@ -424,7 +461,7 @@ async function ownerTab(tab) {
       const { orders } = await api('/api/owner/orders');
       box.innerHTML = orders.length ? '<div class="orders-grid">' + orders.map((o) => orderCard(o)).join('') + '</div>' : '<div class="empty">No orders yet.</div>';
     };
-    await render(); pollTimer = setInterval(render, 5000);
+    await render(); startPoll(render, 6000);
   }
   if (tab === 'menu') {
     const { items } = await api('/api/owner/menu');
@@ -529,14 +566,18 @@ async function ownerTab(tab) {
       <button class="btn" id="addK">Create login</button></div>
     <div class="panel"><div class="panelhead"><h2>Kitchen staff accounts</h2></div>
     ${users.length ? `<div class="scroll"><table class="list"><tr><th>Staff member</th><th>Username</th><th>Role</th><th>Account</th><th></th></tr>
-    ${users.map((u) => `<tr><td><strong>${esc(u.username)}</strong></td><td>${esc(u.username)}</td><td>Kitchen</td><td><span class="badge green">Active</span></td>
-      <td><span class="row"><button class="btn secondary small" data-reset="${u.id}">Reset password</button>
+    ${users.map((u) => `<tr><td><strong>${esc(u.username)}</strong></td><td>${esc(u.username)}</td><td>Kitchen</td><td>${Number(u.is_active) ? '<span class="badge green">Active</span>' : '<span class="badge red">Suspended</span>'}</td>
+      <td><span class="row"><button class="btn secondary small" data-togglek="${u.id}">${Number(u.is_active) ? 'Suspend' : 'Activate'}</button><button class="btn secondary small" data-reset="${u.id}">Reset password</button>
       <button class="btn danger small" data-delk="${u.id}">Delete</button></span></td></tr>`).join('')}</table></div>`
     : '<p class="muted">No kitchen logins yet.</p>'}</div>`;
     document.getElementById('addK').onclick = async () => {
       try { await api('/api/owner/kitchen-users/save', { username: v('kuser'), password: v('kpass') }); toast('Kitchen login created'); ownerTab('kitchen'); }
       catch (e) { document.getElementById('err').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
     };
+    box.querySelectorAll('[data-togglek]').forEach((b) => b.onclick = () => withBusy(b, async () => {
+      try { await api('/api/owner/kitchen-users/toggle', { id: Number(b.dataset.togglek) }); ownerTab('kitchen'); }
+      catch (e) { toast(e.message); }
+    }));
     box.querySelectorAll('[data-reset]').forEach((b) => b.onclick = async () => {
       const password = prompt('New password (8+ characters, bada+chhota letter aur number):');
       if (!password) return;
@@ -610,20 +651,22 @@ async function kitchenPage() {
           ${o.status === 'Placed' ? `<button class="btn danger small" data-reject="${o.id}">Reject</button>` : ''}
         </div>`);
       }).join('') + '</div>' : '<div class="empty">No active orders here. New orders will appear automatically.</div>';
-      app.querySelectorAll('[data-status]').forEach((b) => b.onclick = async () => {
-        await api('/api/kitchen/order-status', { orderId: Number(b.dataset.id), status: b.dataset.status }); render();
-      });
+      app.querySelectorAll('[data-status]').forEach((b) => b.onclick = () => withBusy(b, async () => {
+        try { await api('/api/kitchen/order-status', { orderId: Number(b.dataset.id), status: b.dataset.status }); toast('Order updated'); }
+        catch (e) { toast(e.message); }
+        await render(); // reconcile with server truth either way
+      }));
       app.querySelectorAll('[data-reject]').forEach((b) => b.onclick = async () => {
         const reason = prompt('Reason for rejecting (customer will see this):', 'Item finished');
         if (reason === null) return;
-        await api('/api/kitchen/order-status', { orderId: Number(b.dataset.reject), status: 'Rejected', reason }); render();
+        await withBusy(b, async () => { try { await api('/api/kitchen/order-status', { orderId: Number(b.dataset.reject), status: 'Rejected', reason }); } catch (e) { toast(e.message); } await render(); });
       });
     } catch (e) {
       document.getElementById('offline').classList.remove('hidden');
     }
   }
   await render();
-  pollTimer = setInterval(render, 3000);
+  startPoll(render, 4000);
 }
 
 /* ---------------- SUPER ADMIN ---------------- */

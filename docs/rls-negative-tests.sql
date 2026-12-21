@@ -1,0 +1,14 @@
+-- RLS negative tests — run on STAGING as the least-privilege app role after
+-- enabling policies from docs/rls.sql. Every statement marked EXPECT must match.
+-- NOT executed yet (no local Postgres in build VM) — live RLS is NOT verified.
+--
+-- Setup: two restaurants A (id=1) and B (id=2) with orders in each.
+-- BEGIN;
+-- SELECT set_config('app.role', 'owner', true);
+-- SELECT set_config('app.restaurant_id', '1', true);
+-- SELECT count(*) FROM qrord.orders WHERE restaurant_id = 2;        -- EXPECT 0
+-- UPDATE qrord.orders SET total = 1 WHERE restaurant_id = 2;       -- EXPECT 0 rows
+-- INSERT INTO qrord.orders (restaurant_id, total) VALUES (2, 100);  -- EXPECT policy error
+-- SELECT set_config('app.role', 'superadmin', true);
+-- SELECT count(*) FROM qrord.orders;                                -- EXPECT all rows
+-- ROLLBACK;

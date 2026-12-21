@@ -207,6 +207,10 @@ const MIGRATIONS = [
   `ALTER TABLE ${SCHEMA}.orders ADD COLUMN idempotency_key TEXT`,
   `CREATE UNIQUE INDEX IF NOT EXISTS orders_idempotency_idx ON ${SCHEMA}.orders (restaurant_id, idempotency_key) WHERE idempotency_key IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS security_events_created_idx ON ${SCHEMA}.security_events (id DESC)`,
+  // Super Admin singleton: at most one row can ever exist (atomic first setup).
+  `ALTER TABLE ${SCHEMA}.super_admins ADD COLUMN singleton INTEGER NOT NULL DEFAULT 1`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS super_admins_singleton_idx ON ${SCHEMA}.super_admins (singleton)`,
+  `ALTER TABLE ${SCHEMA}.kitchen_users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1`,
 ];
 
 async function initDb() {

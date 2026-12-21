@@ -1,0 +1,30 @@
+-- Tableflow PostgreSQL Row Level Security — PROPOSED, NOT YET ENABLED LIVE.
+-- Status 2026-12-21: local Postgres unavailable in the build VM, so these policies
+-- have NOT been executed or verified. Do not enable in production until the negative
+-- tests in docs/rls-negative-tests.sql pass on a staging copy with the real app role.
+--
+-- Why not enabled blindly: the app currently connects as the database owner role,
+-- which bypasses RLS. Real enforcement needs (a) a least-privilege app role that is
+-- NOT the table owner and does NOT have BYPASSRLS, (b) the app setting
+--   SELECT set_config('app.restaurant_id', '<id>', true);
+--   SELECT set_config('app.role', 'owner|kitchen|superadmin|customer', true);
+-- inside every transaction, and (c) a deliberate superadmin policy (below).
+-- App-level tenant checks already enforce isolation today; RLS is defence-in-depth.
+
+-- Example for one tenant table (repeat pattern for menu_items, dining_tables,
+-- kitchen_users, orders, payments):
+-- ALTER TABLE qrord.orders ENABLE ROW LEVEL SECURITY;
+-- ALTER TABLE qrord.orders FORCE ROW LEVEL SECURITY;
+-- CREATE POLICY orders_tenant_isolation ON qrord.orders
+--   USING (
+--     current_setting('app.role', true) = 'superadmin'
+--     OR restaurant_id = NULLIF(current_setting('app.restaurant_id', true), '')::int
+--   )
+--   WITH CHECK (
+--     current_setting('app.role', true) = 'superadmin'
+--     OR restaurant_id = NULLIF(current_setting('app.restaurant_id', true), '')::int
+--   );
+-- order_items has no restaurant_id: policy via EXISTS join to orders.
+-- restaurants table: owner sees own row; superadmin sees all; customer sees only
+-- the row matching the slug being ordered from (handled app-side today).
+-- security_events / settings / super_admins: superadmin role only.

@@ -171,14 +171,16 @@ function readBody(req) {
 async function loginGuard(key) {
   const rows = await query(`SELECT * FROM ${S}login_attempts WHERE key=$1`, [key]);
   if (rows[0] && rows[0].locked_until && new Date(rows[0].locked_until) > new Date()) {
-    return 'Too many wrong attempts. Try again after 10 minutes.';
+    return 'Too many wrong attempts. Try again after 2 minutes.';
   }
   return null;
 }
 async function loginFailed(key) {
   const rows = await query(`SELECT * FROM ${S}login_attempts WHERE key=$1`, [key]);
   const count = (rows[0] ? Number(rows[0].count) : 0) + 1;
-  const locked = count >= 5 ? new Date(Date.now() + 10 * 60 * 1000).toISOString() : null;
+  // Progressive cap: lock only this account+IP pair for 2 minutes (an attacker
+  // cannot lock the real owner out from a different network).
+  const locked = count >= 5 ? new Date(Date.now() + 2 * 60 * 1000).toISOString() : null;
   if (rows[0]) await query(`UPDATE ${S}login_attempts SET count=$1, locked_until=$2 WHERE key=$3`, [count, locked, key]);
   else await query(`INSERT INTO ${S}login_attempts (key,count,locked_until) VALUES ($1,$2,$3)`, [key, count, locked]);
 }
@@ -219,9 +221,10 @@ async function resolveAuth(req, res) {
     if (auth.role === 'superadmin') row = (await query(`SELECT token_version FROM ${S}super_admins WHERE username=$1`, [auth.username]))[0];
     else if (auth.role === 'owner') row = (await query(`SELECT token_version FROM ${S}restaurants WHERE id=$1`, [auth.restaurantId]))[0];
     else if (auth.role === 'kitchen') row = auth.userId
-      ? (await query(`SELECT token_version FROM ${S}kitchen_users WHERE id=$1`, [auth.userId]))[0]
-      : (await query(`SELECT token_version FROM ${S}kitchen_users WHERE username=$1`, [auth.username]))[0];
+      ? (await query(`SELECT token_version,is_active FROM ${S}kitchen_users WHERE id=$1`, [auth.userId]))[0]
+      : (await query(`SELECT token_version,is_active FROM ${S}kitchen_users WHERE username=$1`, [auth.username]))[0];
     if (!row || Number(row.token_version || 0) !== Number(auth.tv || 0)) return null;
+    if (auth.role === 'kitchen' && row.is_active !== undefined && !Number(row.is_active)) return null;
   } catch { return null; }
   // Sliding idle window: refresh cookie at most hourly.
   if (res && auth.seen && Date.now() - auth.seen > 3600 * 1000) setSession(res, auth);
@@ -318,7 +321,22 @@ const DEMO_ITEMS = [
 ];
 async function seedDemo() {
   const existing = await query(`SELECT id FROM ${S}restaurants WHERE slug=$1`, ['spice-route-demo']);
-  if (existing[0]) return;
+  if (existing[0]) {
+    // Production: demo restaurant stays viewable/orderable for customer demo, but
+    // demo owner/kitchen logins are disabled (random password + session revocation),
+    // exactly once. Existing demo orders remain in the demo restaurant only.
+    if (IS_PROD && process.env.SEED_DEMO !== '1') {
+      const done = await query(`SELECT value FROM ${S}settings WHERE key='demo_logins_disabled_v1'`);
+      if (!done[0]) {
+        const rid = existing[0].id;
+        await query(`UPDATE ${S}restaurants SET password_hash=$1, token_version=token_version+1 WHERE id=$2`, [hashPassword(crypto.randomBytes(24).toString('hex')), rid]);
+        await query(`UPDATE ${S}kitchen_users SET password_hash=$1, token_version=token_version+1 WHERE restaurant_id=$2`, [hashPassword(crypto.randomBytes(24).toString('hex')), rid]);
+        await setSetting('demo_logins_disabled_v1', new Date().toISOString());
+      }
+    }
+    return;
+  }
+  if (IS_PROD && process.env.SEED_DEMO !== '1') return; // never seed default demo passwords in production
   await tx(async (q) => {
     const r = await q(
       `INSERT INTO ${S}restaurants (slug,name,owner_name,mobile,password_hash,monthly_price,status,paid_until,is_demo)
@@ -390,7 +408,7 @@ async function api(req, res, url) {
   if (p === '/api/order' && method === 'POST') {
     const { slug, code, items, note, deviceId } = body;
     const idemKey = /^[A-Za-z0-9_-]{8,80}$/.test(String(body.idempotencyKey || '')) ? String(body.idempotencyKey) : null;
-    if (!Array.isArray(items) || !items.length || items.length > 50) return sendJson(res, 400, { error: 'Cart is empty or too large' });
+    if (!Array.isArray(items) || !items.length || items.length > 20) return sendJson(res, 400, { error: 'Cart is empty or too large (max 20 different items)' });
     if (typeof slug !== 'string' || typeof code !== 'string' || slug.length > 60 || code.length > 40) return sendJson(res, 400, { error: 'Invalid table link' });
     if (!(await rateLimit('order-ip:' + clientIp(req), 60, 600))) return sendJson(res, 429, { error: 'Too many orders in a short time. Please wait a few minutes.' });
     try {
@@ -405,7 +423,10 @@ async function api(req, res, url) {
           const prev = (await q(`SELECT * FROM ${S}orders WHERE restaurant_id=$1 AND idempotency_key=$2`, [r.id, idemKey]))[0];
           if (prev) return { orderId: prev.id, total: prev.total, tableLabel: prev.table_label, statusToken: orderStatusToken(prev.id), duplicate: true };
         }
-        // rate limit: max 5 orders per table+device in 10 minutes
+        // Layered server-side rate limits: IP (above) + restaurant + table + device.
+        if (!(await rateLimit('order-rest:' + r.id, 120, 600))) throw { code: 429, msg: 'Restaurant is receiving too many orders right now. Please ask our staff.' };
+        if (!(await rateLimit('order-table:' + t.id, 15, 600))) throw { code: 429, msg: 'Too many orders from this table. Please wait a few minutes.' };
+        // max 5 orders per table+device in 10 minutes
         const recent = await q(
           `SELECT COUNT(*) AS c FROM ${S}orders WHERE table_id=$1 AND device_id=$2 AND created_at > $3`,
           [t.id, String(deviceId || ''), new Date(Date.now() - 10 * 60 * 1000).toISOString()]);
@@ -413,10 +434,14 @@ async function api(req, res, url) {
         let total = 0;
         const lines = [];
         const merged = new Map();
+        let totalQty = 0;
         for (const it of items) {
           const itemId = Number(it && it.itemId), qtyRaw = Number(it && it.qty);
           if (!Number.isInteger(itemId) || itemId <= 0 || !Number.isInteger(qtyRaw) || qtyRaw < 1 || qtyRaw > 20) throw { code: 400, msg: 'Invalid item or quantity' };
-          merged.set(itemId, Math.min(20, (merged.get(itemId) || 0) + qtyRaw));
+          if (merged.has(itemId)) throw { code: 400, msg: 'Duplicate item in cart' };
+          totalQty += qtyRaw;
+          if (totalQty > 50) throw { code: 400, msg: 'Cart quantity too large' };
+          merged.set(itemId, qtyRaw);
         }
         for (const [mergedId, mergedQty] of merged) {
           const it = { itemId: mergedId };
@@ -491,7 +516,7 @@ async function api(req, res, url) {
   }
   if (p === '/api/owner/login' && method === 'POST') {
     if (!(await rateLimit('login-ip:' + clientIp(req), 30, 600))) return sendJson(res, 429, { error: 'Too many login attempts. Thoda ruk kar try karo.' });
-    const key = 'owner:' + body.mobile;
+    const key = 'owner:' + body.mobile + ':' + clientIp(req);
     const locked = await loginGuard(key); if (locked) { await logEvent(req, 'login_lockout', { role: 'owner' }, 'mobile ending ' + String(body.mobile || '').slice(-2)); return sendJson(res, 429, { error: locked }); }
     const r = (await query(`SELECT * FROM ${S}restaurants WHERE mobile=$1`, [body.mobile]))[0];
     if (!r || !verifyPassword(body.password || '', r.password_hash)) { await loginFailed(key); await logEvent(req, 'login_failed', { role: 'owner' }, 'mobile ending ' + String(body.mobile || '').slice(-2), r?.id); return sendJson(res, 401, { error: 'Wrong mobile number or password' }); }
@@ -503,9 +528,10 @@ async function api(req, res, url) {
   }
   if (p === '/api/kitchen/login' && method === 'POST') {
     if (!(await rateLimit('login-ip:' + clientIp(req), 30, 600))) return sendJson(res, 429, { error: 'Too many login attempts. Thoda ruk kar try karo.' });
-    const key = 'kitchen:' + body.username;
+    const key = 'kitchen:' + body.username + ':' + clientIp(req);
     const locked = await loginGuard(key); if (locked) { await logEvent(req, 'login_lockout', { role: 'kitchen', username: String(body.username || '').slice(0, 40) }); return sendJson(res, 429, { error: locked }); }
     const u = (await query(`SELECT * FROM ${S}kitchen_users WHERE username=$1`, [body.username]))[0];
+    if (u && !Number(u.is_active)) { await logEvent(req, 'login_blocked_suspended', { role: 'kitchen', username: u.username }, '', u.restaurant_id); return sendJson(res, 403, { error: 'Ye kitchen account band hai. Owner se baat karo.' }); }
     if (!u || !verifyPassword(body.password || '', u.password_hash)) { await loginFailed(key); await logEvent(req, 'login_failed', { role: 'kitchen', username: String(body.username || '').slice(0, 40) }, '', u?.restaurant_id); return sendJson(res, 401, { error: 'Wrong username or password' }); }
     const mfa = await mfaGate(req, u, body, 'kitchen'); if (mfa) return sendJson(res, mfa.code, mfa.body);
     await loginOk(key);
@@ -540,14 +566,16 @@ async function api(req, res, url) {
     if (p === '/api/mfa/verify' && method === 'POST') {
       if (!account.mfa_secret || !totpVerify(account.mfa_secret, body.code)) return sendJson(res, 400, { error: 'Code galat hai. Authenticator app ka naya code dalo.' });
       const recovery = Array.from({ length: 8 }, () => randomCode(4) + '-' + randomCode(4));
-      await query(`UPDATE ${S}${table} SET mfa_enabled=1, mfa_recovery=$1 WHERE id=$2`, [JSON.stringify(recovery.map((c) => sha256(c))), account.id]);
+      await query(`UPDATE ${S}${table} SET mfa_enabled=1, mfa_recovery=$1, token_version=token_version+1 WHERE id=$2`, [JSON.stringify(recovery.map((c) => sha256(c))), account.id]);
+      setSession(res, { ...auth, tv: Number(account.token_version || 0) + 1 });
       await logEvent(req, 'mfa_enabled', auth);
       return sendJson(res, 200, { ok: true, recoveryCodes: recovery });
     }
     if (p === '/api/mfa/disable' && method === 'POST') {
       if (!verifyPassword(body.password || '', account.password_hash)) return sendJson(res, 401, { error: 'Password galat hai' });
       if (Number(account.mfa_enabled) && !totpVerify(account.mfa_secret, body.code)) return sendJson(res, 400, { error: 'MFA code galat hai' });
-      await query(`UPDATE ${S}${table} SET mfa_secret=NULL, mfa_enabled=0, mfa_recovery=NULL WHERE id=$1`, [account.id]);
+      await query(`UPDATE ${S}${table} SET mfa_secret=NULL, mfa_enabled=0, mfa_recovery=NULL, token_version=token_version+1 WHERE id=$1`, [account.id]);
+      setSession(res, { ...auth, tv: Number(account.token_version || 0) + 1 });
       await logEvent(req, 'mfa_disabled', auth);
       return sendJson(res, 200, { ok: true });
     }
@@ -645,7 +673,7 @@ async function api(req, res, url) {
       return sendJson(res, 200, { orders: await ordersWithItems(rid, false, url.searchParams.get('limit'), url.searchParams.get('offset')) });
     }
     if (p === '/api/owner/kitchen-users' && method === 'GET') {
-      return sendJson(res, 200, { users: await query(`SELECT id,username,created_at FROM ${S}kitchen_users WHERE restaurant_id=$1 ORDER BY id`, [rid]) });
+      return sendJson(res, 200, { users: await query(`SELECT id,username,is_active,created_at FROM ${S}kitchen_users WHERE restaurant_id=$1 ORDER BY id`, [rid]) });
     }
     if (p === '/api/owner/kitchen-users/save' && method === 'POST') {
       const { id, username, password } = body;
@@ -662,6 +690,15 @@ async function api(req, res, url) {
         await logEvent(req, 'kitchen_login_created', auth, 'username=' + username, rid);
       }
       return sendJson(res, 200, { ok: true });
+    }
+    if (p === '/api/owner/kitchen-users/toggle' && method === 'POST') {
+      const u = (await query(`SELECT * FROM ${S}kitchen_users WHERE id=$1 AND restaurant_id=$2`, [body.id, rid]))[0];
+      if (!u) return sendJson(res, 404, { error: 'Not found' });
+      const next = Number(u.is_active) ? 0 : 1;
+      // Suspending revokes live sessions immediately (token_version bump).
+      await query(`UPDATE ${S}kitchen_users SET is_active=$1, token_version=token_version+1 WHERE id=$2 AND restaurant_id=$3`, [next, body.id, rid]);
+      await logEvent(req, next ? 'kitchen_login_activated' : 'kitchen_login_suspended', auth, 'username=' + u.username, rid);
+      return sendJson(res, 200, { ok: true, isActive: !!next });
     }
     if (p === '/api/owner/kitchen-users/delete' && method === 'POST') {
       await query(`DELETE FROM ${S}kitchen_users WHERE id=$1 AND restaurant_id=$2`, [body.id, rid]);
@@ -712,19 +749,28 @@ async function api(req, res, url) {
     return sendJson(res, 200, { setupNeeded: !rows[0], loggedIn: !!(auth && auth.role === 'superadmin') });
   }
   if (p === '/api/superadmin/setup' && method === 'POST') {
-    const rows = await query(`SELECT id FROM ${S}super_admins LIMIT 1`);
-    if (rows[0]) return sendJson(res, 409, { error: 'Super admin account already exists. Please log in.' });
     if (!body.username || String(body.username).length > 40) return sendJson(res, 400, { error: 'Username required' });
     const sProblem = passwordProblem(body.password, 10, [body.username]);
     if (sProblem) return sendJson(res, 400, { error: sProblem });
-    await query(`INSERT INTO ${S}super_admins (username,password_hash) VALUES ($1,$2)`, [body.username, hashPassword(body.password)]);
+    try {
+      // Atomic: singleton unique index guarantees only one first setup can ever win,
+      // even under concurrent requests. Setup is permanently closed afterwards.
+      await tx(async (q) => {
+        const rows = await q(`SELECT id FROM ${S}super_admins LIMIT 1`);
+        if (rows[0]) throw { code: 409, msg: 'Super admin account already exists. Please log in.' };
+        await q(`INSERT INTO ${S}super_admins (username,password_hash,singleton) VALUES ($1,$2,1)`, [body.username, hashPassword(body.password)]);
+      });
+    } catch (e) {
+      if (e && e.msg) return sendJson(res, e.code, { error: e.msg });
+      return sendJson(res, 409, { error: 'Super admin account already exists. Please log in.' });
+    }
     await logEvent(req, 'superadmin_created', { role: 'superadmin', username: body.username });
     setSession(res, { role: 'superadmin', username: body.username, tv: 0 });
     return sendJson(res, 200, { ok: true });
   }
   if (p === '/api/superadmin/login' && method === 'POST') {
     if (!(await rateLimit('login-ip:' + clientIp(req), 30, 600))) return sendJson(res, 429, { error: 'Too many login attempts. Thoda ruk kar try karo.' });
-    const key = 'super:' + body.username;
+    const key = 'super:' + body.username + ':' + clientIp(req);
     const locked = await loginGuard(key); if (locked) { await logEvent(req, 'login_lockout', { role: 'superadmin', username: String(body.username || '').slice(0, 40) }); return sendJson(res, 429, { error: locked }); }
     const u = (await query(`SELECT * FROM ${S}super_admins WHERE username=$1`, [body.username]))[0];
     if (!u || !verifyPassword(body.password || '', u.password_hash)) { await loginFailed(key); await logEvent(req, 'login_failed', { role: 'superadmin', username: String(body.username || '').slice(0, 40) }); return sendJson(res, 401, { error: 'Wrong username or password' }); }

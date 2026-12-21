@@ -16,12 +16,12 @@ System owner (Super Admin) har restaurant ka monthly subscription price set kart
 | `/superadmin` | System owner dashboard (pehli baar kholne par one-time account setup) |
 | `/` | Home / demo |
 
-## Demo logins
+## Demo restaurant
 
-- Demo restaurant: **Spice Route (Demo)** — 10 items, Tables 1–6
-- Demo owner: mobile `9000000001` / password `demo123`
-- Demo kitchen: username `demokitchen` / password `kitchen123`
-- Demo restaurant Super Admin dashboard se delete kiya ja sakta hai (live jaane se pehle delete kar dena).
+- **Spice Route (Demo)** — 10 items, Tables 1–6, customer demo ke liye viewable/orderable.
+- Production me demo owner/kitchen login **band** hai (koi default password seed nahi hota;
+  purane demo login deploy par disable ho jate hain). Demo restaurant Super Admin
+  dashboard se delete kiya ja sakta hai.
 
 ## Environment variables (Vercel me set karo)
 

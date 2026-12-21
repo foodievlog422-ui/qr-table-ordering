@@ -62,8 +62,12 @@ async function main() {
 
   // superadmin setup policy + create
   check('weak superadmin pw rejected', (await req('POST', '/api/superadmin/setup', { username: 'boss', password: 'admin123' })).status === 400);
-  const sup = await req('POST', '/api/superadmin/setup', { username: 'boss', password: 'Vault@2026secure' });
-  check('superadmin setup', sup.status === 200);
+  const [supA, supB] = await Promise.all([
+    req('POST', '/api/superadmin/setup', { username: 'boss', password: 'Vault@2026secure' }),
+    req('POST', '/api/superadmin/setup', { username: 'boss2', password: 'Vault@2026secure' }),
+  ]);
+  check('concurrent superadmin setup: exactly one wins', [supA.status, supB.status].sort().join() === '200,409', supA.status + '/' + supB.status);
+  const sup = supA.status === 200 ? supA : supB;
   check('superadmin setup once only', (await req('POST', '/api/superadmin/setup', { username: 'boss2', password: 'Vault@2026secure' })).status === 409);
 
   // RBAC matrix
@@ -140,6 +144,17 @@ async function main() {
   check('old password dead', (await req('POST', '/api/owner/login', { mobile: '9222222222', password: 'Bistro@2026x' })).status === 401);
   check('new password works', (await req('POST', '/api/owner/login', { mobile: '9222222222', password: 'Bistro@2027y' })).status === 200);
 
+  check('duplicate cart item rejected', (await req('POST', '/api/order', { slug: 'spice-route-demo', code: t1.code, deviceId: 'd3', items: [{ itemId: bc.id, qty: 1 }, { itemId: bc.id, qty: 1 }] })).status === 400);
+  check('fractional qty rejected', (await req('POST', '/api/order', { slug: 'spice-route-demo', code: t1.code, deviceId: 'd3', items: [{ itemId: bc.id, qty: 1.5 }] })).status === 400);
+  // kitchen suspend revokes live session + blocks login
+  const kUsers = (await req('GET', '/api/owner/kitchen-users', null, owner.cookie)).data.users;
+  const demoK = kUsers.find((u) => u.username === 'demokitchen');
+  const kSess = await req('POST', '/api/kitchen/login', { username: 'demokitchen', password: 'kitchen123' });
+  await req('POST', '/api/owner/kitchen-users/toggle', { id: demoK.id }, owner.cookie);
+  check('suspended kitchen session dies immediately', (await req('GET', '/api/me', null, kSess.cookie)).data.role === null);
+  check('suspended kitchen cannot login', (await req('POST', '/api/kitchen/login', { username: 'demokitchen', password: 'kitchen123' })).status === 403);
+  await req('POST', '/api/owner/kitchen-users/toggle', { id: demoK.id }, owner.cookie);
+  check('reactivated kitchen can login', (await req('POST', '/api/kitchen/login', { username: 'demokitchen', password: 'kitchen123' })).status === 200);
   // CSRF / cross-origin, injection login, body size, pagination
   check('cross-origin POST blocked', (await req('POST', '/api/order', orderBody, null, { Origin: 'https://evil.example' })).status === 403);
   check('SQLi login rejected', (await req('POST', '/api/owner/login', { mobile: "' OR 1=1 --", password: 'x' })).status === 401);

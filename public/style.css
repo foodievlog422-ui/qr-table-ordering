@@ -173,3 +173,10 @@ table.list td{padding:12px 7px;border-bottom:1px solid #f1f1f1;vertical-align:to
   table.list{min-width:540px}
 }
 @media(min-width:620px){.cust{margin-top:18px;margin-bottom:18px;border-radius:20px;min-height:calc(100vh - 36px);overflow:hidden}}
+
+/* Button responsiveness: instant pressed feedback, touch-friendly, no double-tap zoom */
+button, .btn { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+button:active, .btn:active { transform: scale(.97); }
+button.busy { opacity: .65; pointer-events: none; }
+button:disabled { opacity: .6; }
+@media (max-width: 640px) { button, .btn { min-height: 40px; } }
