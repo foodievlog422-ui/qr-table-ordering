@@ -73,3 +73,9 @@ ordering apne aap band ho jati hai.
 - Purane orders me item ka naam/price save rehta hai; menu badalne se purana order nahi badalta.
 - Passwords hash hote hain; galat login baar-baar karne par 10 minute lock.
 - Inactive/expired restaurant ke naye order server rok deta hai; staff login karke purane order pure kar sakta hai.
+
+## Security
+- MFA (authenticator app) Super Admin + Owner dashboard ke Security panel se on karo; recovery codes safe rakho.
+- Security audit log Super Admin dashboard me dikhta hai.
+- Backup/privacy/secret-rotation procedure: `docs/SECURITY-OPERATIONS.md`
+- Security tests: `node tests/security.test.js` (synthetic local data only)

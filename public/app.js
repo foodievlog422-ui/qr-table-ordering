@@ -12,7 +12,7 @@ function toast(msg) {
 async function api(path, body) {
   const r = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.error || 'Something went wrong');
+  if (!r.ok) { const e = new Error(data.error || 'Something went wrong'); e.data = data; throw e; }
   return data;
 }
 window.addEventListener('offline', () => document.getElementById('offline').classList.remove('hidden'));
@@ -184,6 +184,7 @@ async function customerPage(slug, code) {
   }
   function showCart() {
     const { total } = cartCount();
+    const idempotencyKey = 'ord-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
     const sheet = document.createElement('div');
     sheet.className = 'sheet';
     sheet.innerHTML = `<div class="panel">
@@ -202,7 +203,7 @@ async function customerPage(slug, code) {
       e.target.disabled = true; e.target.textContent = 'Placing order…';
       try {
         const out = await api('/api/order', {
-          slug, code, deviceId,
+          slug, code, deviceId, idempotencyKey,
           note: sheet.querySelector('#note').value,
           items: [...cart].map(([itemId, qty]) => ({ itemId, qty })),
         });
@@ -221,7 +222,8 @@ async function customerPage(slug, code) {
 async function orderStatusPage(id) {
   async function render() {
     try {
-      const tok = localStorage.getItem(lastOrderKey + '_token') || ''; const o = await api('/api/order-status/' + id + (tok ? '?t=' + encodeURIComponent(tok) : ''));
+      const tok = new URLSearchParams(location.search).get('t') || '';
+      const o = await api('/api/order-status/' + id + (tok ? '?t=' + encodeURIComponent(tok) : ''));
       const steps = ['Placed', 'Confirmed', 'Preparing', 'Ready', 'Served'];
       const idx = steps.indexOf(o.status);
       app.innerHTML = `<div class="cust fade"><div class="cust-head"><div class="kicker">Welcome to</div><div class="name">${esc(o.restaurant)}</div></div><main>
@@ -252,7 +254,7 @@ function joinPage() {
     <label>Restaurant name</label><input id="restaurantName">
     <label>Your name</label><input id="ownerName">
     <label>Mobile number (10 digit)</label><input id="mobile" inputmode="numeric" maxlength="10">
-    <label>Password (6+ characters)</label><input id="password" type="password">
+    <label>Password (10+ characters, bada+chhota letter aur number)</label><input id="password" type="password">
     <button class="btn" id="go" style="width:100%;padding:14px">Create account</button>
     <p class="muted" style="margin-top:14px">Already registered? <a href="/owner">Owner login</a></p>
     <p class="muted" style="margin-top:6px">After signup, your restaurant stays inactive until your subscription is activated by us.</p>`);
@@ -266,6 +268,75 @@ function joinPage() {
   };
 }
 const v = (id) => document.getElementById(id).value.trim();
+// Login with MFA step: if server asks for a code, reveal the code field and retry.
+async function loginWithMfa(path, payload, errBoxId) {
+  try { await api(path, payload); return true; }
+  catch (e) {
+    if (e.data && e.data.mfaRequired) {
+      const box = document.getElementById(errBoxId);
+      box.innerHTML = `<div class="error">${esc(e.message)}</div>
+        <label>Authenticator code (6 digit) ya recovery code</label><input id="mfaCode" inputmode="numeric" autocomplete="one-time-code">`;
+      const code = prompt('Authenticator app ka 6-digit code dalo:');
+      if (!code) return false;
+      await api(path, { ...payload, mfaCode: code.trim() });
+      return true;
+    }
+    throw e;
+  }
+}
+// MFA + change-password panel (owner / super admin)
+async function securityPanelHtml() {
+  let st = { enabled: false };
+  try { st = await api('/api/mfa/status'); } catch {}
+  return `<div class="panel"><div class="panelhead"><h2>Security — MFA & password</h2>
+    <span class="badge ${st.enabled ? 'green' : 'amber'}">${st.enabled ? 'MFA ON' : 'MFA OFF'}</span></div>
+    <div id="secErr"></div><div id="mfaBox"></div>
+    ${st.enabled
+      ? '<button class="btn danger small" id="mfaDisable">MFA band karo</button>'
+      : '<p class="muted">Authenticator app (Google Authenticator/Authy) se extra lock lagao. Login par password ke baad 6-digit code lagega.</p><button class="btn small" id="mfaSetup">MFA setup karo</button>'}
+    <hr style="margin:16px 0;border:0;border-top:1px solid #eee">
+    <label>Current password</label><input id="curPw" type="password">
+    <label>Naya password (10+ characters, bada+chhota letter aur number)</label><input id="newPw" type="password">
+    <button class="btn secondary small" id="changePw">Password badlo (sab jagah logout hoga)</button>
+  </div>`;
+}
+function wireSecurityPanel() {
+  const err = (m) => { const b = document.getElementById('secErr'); if (b) b.innerHTML = `<div class="error">${esc(m)}</div>`; };
+  const setup = document.getElementById('mfaSetup');
+  if (setup) setup.onclick = async () => {
+    try {
+      const out = await api('/api/mfa/setup', {});
+      document.getElementById('mfaBox').innerHTML = `
+        <p class="muted">Authenticator app me ye QR scan karo, ya secret manually dalo. Secret sirf abhi dikhega.</p>
+        <img src="${out.qr}" style="width:200px;border:1px solid #eee;border-radius:12px">
+        <p><strong>Secret:</strong> <code>${esc(out.secret)}</code></p>
+        <label>App ka 6-digit code dalo</label><input id="mfaVerifyCode" inputmode="numeric">
+        <button class="btn small" id="mfaVerify">Verify karke MFA ON karo</button>`;
+      document.getElementById('mfaVerify').onclick = async () => {
+        try {
+          const done = await api('/api/mfa/verify', { code: v('mfaVerifyCode') });
+          document.getElementById('mfaBox').innerHTML = `<div class="ok-msg">MFA ON ho gaya ✅ Recovery codes screenshot/note karke safe rakho — ye dobara nahi dikhenge:</div>
+            <p style="font-family:monospace;line-height:1.9">${done.recoveryCodes.map(esc).join('<br>')}</p>`;
+          toast('MFA ON');
+        } catch (e) { err(e.message); }
+      };
+    } catch (e) { err(e.message); }
+  };
+  const dis = document.getElementById('mfaDisable');
+  if (dis) dis.onclick = async () => {
+    const password = prompt('Password dalo:'); if (!password) return;
+    const code = prompt('Authenticator code dalo:'); if (!code) return;
+    try { await api('/api/mfa/disable', { password, code }); toast('MFA band ho gaya'); route(); }
+    catch (e) { err(e.message); }
+  };
+  const cp = document.getElementById('changePw');
+  if (cp) cp.onclick = async () => {
+    try {
+      const out = await api('/api/change-password', { currentPassword: v('curPw'), newPassword: v('newPw') });
+      alert(out.note); route();
+    } catch (e) { err(e.message); }
+  };
+}
 
 async function ownerPage() {
   const me = await api('/api/me');
@@ -277,7 +348,7 @@ async function ownerPage() {
       <button class="btn" id="go" style="width:100%;padding:14px">Login</button>
       <p class="muted" style="margin-top:14px">New restaurant? <a href="/join">Add your restaurant</a></p>`);
     document.getElementById('go').onclick = async () => {
-      try { await api('/api/owner/login', { mobile: v('mobile'), password: v('password') }); route(); }
+      try { if (await loginWithMfa('/api/owner/login', { mobile: v('mobile'), password: v('password') }, 'err')) route(); }
       catch (e) { document.getElementById('err').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
     };
     return;
@@ -341,6 +412,8 @@ async function ownerTab(tab) {
         </div>
       </div>
     </div>`;
+    box.insertAdjacentHTML('beforeend', await securityPanelHtml());
+    wireSecurityPanel();
     box.querySelectorAll('[data-go]').forEach((b) => b.onclick = () => {
       const target = app.querySelector(`.sidebar [data-tab="${b.dataset.go}"]`) || app.querySelector(`[data-tab="${b.dataset.go}"]`);
       if (target) target.click();
@@ -425,6 +498,7 @@ async function ownerTab(tab) {
       <div class="row" style="justify-content:center;margin-top:10px">
         <a class="btn small" href="${t.qr}" download="${esc(t.label)}-QR.png">Download QR</a>
         <button class="btn secondary small" data-rename="${t.id}">Rename</button>
+        <button class="btn secondary small" data-regen="${t.id}">New QR code</button>
         <button class="btn danger small" data-delt="${t.id}">Delete</button>
       </div></div>`).join('')}</div>`;
     document.getElementById('addTable').onclick = async () => {
@@ -436,6 +510,11 @@ async function ownerTab(tab) {
       if (!label) return;
       await api('/api/owner/tables/save', { id: Number(b.dataset.rename), label }); ownerTab('tables');
     });
+    box.querySelectorAll('[data-regen]').forEach((b) => b.onclick = async () => {
+      if (!confirm('Naya QR code banega aur purana printed QR turant band ho jayega. Naya QR print karke table par lagana padega. Pakka?')) return;
+      try { const out = await api('/api/owner/tables/regenerate', { id: Number(b.dataset.regen) }); toast(out.note); ownerTab('tables'); }
+      catch (e) { toast(e.message); }
+    });
     box.querySelectorAll('[data-delt]').forEach((b) => b.onclick = async () => {
       if (!confirm('Delete this table? Its printed QR will stop working.')) return;
       await api('/api/owner/tables/delete', { id: Number(b.dataset.delt) }); ownerTab('tables');
@@ -446,7 +525,7 @@ async function ownerTab(tab) {
     box.innerHTML = `
     <div class="panel"><div class="panelhead"><h2>Create kitchen login</h2></div><div id="err"></div>
       <label>Username</label><input id="kuser">
-      <label>Password (6+ characters)</label><input id="kpass">
+      <label>Password (8+ characters, bada+chhota letter aur number)</label><input id="kpass">
       <button class="btn" id="addK">Create login</button></div>
     <div class="panel"><div class="panelhead"><h2>Kitchen staff accounts</h2></div>
     ${users.length ? `<div class="scroll"><table class="list"><tr><th>Staff member</th><th>Username</th><th>Role</th><th>Account</th><th></th></tr>
@@ -459,7 +538,7 @@ async function ownerTab(tab) {
       catch (e) { document.getElementById('err').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
     };
     box.querySelectorAll('[data-reset]').forEach((b) => b.onclick = async () => {
-      const password = prompt('New password (6+ characters):');
+      const password = prompt('New password (8+ characters, bada+chhota letter aur number):');
       if (!password) return;
       try { await api('/api/owner/kitchen-users/save', { id: Number(b.dataset.reset), password }); toast('Password reset'); }
       catch (e) { toast(e.message); }
@@ -481,7 +560,7 @@ async function kitchenPage() {
       <label>Password</label><input id="password" type="password">
       <button class="btn" id="go" style="width:100%;padding:14px">Login</button>`);
     document.getElementById('go').onclick = async () => {
-      try { await api('/api/kitchen/login', { username: v('username'), password: v('password') }); route(); }
+      try { if (await loginWithMfa('/api/kitchen/login', { username: v('username'), password: v('password') }, 'err')) route(); }
       catch (e) { document.getElementById('err').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
     };
     return;
@@ -554,7 +633,7 @@ async function superPage() {
     app.innerHTML = authShell('Create your Super Admin account', 'One-time setup — system owner only', `
       <p class="muted" style="margin-bottom:12px">This can be done only once. Do it now, before sharing any link.</p><div id="err"></div>
       <label>Username</label><input id="username">
-      <label>Password (8+ characters)</label><input id="password" type="password">
+      <label>Password (10+ characters, bada+chhota letter aur number)</label><input id="password" type="password">
       <button class="btn" id="go" style="width:100%;padding:14px">Create account</button>`);
     document.getElementById('go').onclick = async () => {
       try { await api('/api/superadmin/setup', { username: v('username'), password: v('password') }); route(); }
@@ -569,7 +648,7 @@ async function superPage() {
       <label>Password</label><input id="password" type="password">
       <button class="btn" id="go" style="width:100%;padding:14px">Login</button>`);
     document.getElementById('go').onclick = async () => {
-      try { await api('/api/superadmin/login', { username: v('username'), password: v('password') }); route(); }
+      try { if (await loginWithMfa('/api/superadmin/login', { username: v('username'), password: v('password') }, 'err')) route(); }
       catch (e) { document.getElementById('err').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
     };
     return;
@@ -599,6 +678,10 @@ async function superPage() {
       <input id="defaultPrice" type="number" value="${data.defaultPrice}" style="width:110px;margin:0">
       <button class="btn small" id="saveDefault">Save</button></span>
     </div>
+    <div id="superSecurity"></div>
+    <div class="panel"><div class="panelhead"><h2>Security events</h2><button class="btn secondary small" id="loadEvents">Load recent events</button></div>
+      <div id="secEvents"><p class="muted">Failed logins, lockouts, price/subscription/staff changes, QR regeneration — sab yahan record hota hai.</p></div>
+    </div>
     ${data.restaurants.map((r) => `<div class="panel">
       <div class="spread"><h3>${esc(r.name)} ${r.is_demo ? '<span class="badge">Demo</span>' : ''}</h3>
         ${r.active ? '<span class="badge green">Active</span>' : '<span class="badge red">Inactive / expired</span>'}</div>
@@ -618,6 +701,15 @@ async function superPage() {
     `,
   });
   document.getElementById('logout').onclick = async () => { await api('/api/logout', {}); route(); };
+  document.getElementById('superSecurity').innerHTML = await securityPanelHtml();
+  wireSecurityPanel();
+  document.getElementById('loadEvents').onclick = async () => {
+    const { events } = await api('/api/superadmin/security-events?limit=100');
+    document.getElementById('secEvents').innerHTML = events.length
+      ? `<div class="scroll"><table class="list"><tr><th>Time</th><th>Event</th><th>Who</th><th>Detail</th><th>IP</th></tr>
+         ${events.map((e) => `<tr><td>${fmtTime(e.created_at)}</td><td><strong>${esc(e.event)}</strong></td><td>${esc(e.actor_role)} ${esc(e.actor_id)}</td><td>${esc(e.detail)}</td><td>${esc(e.ip)}</td></tr>`).join('')}</table></div>`
+      : '<p class="muted">Abhi koi event nahi.</p>';
+  };
   document.getElementById('copyLink').onclick = async () => {
     const input = document.getElementById('joinLink');
     try { await navigator.clipboard.writeText(input.value); toast('Link copied'); }

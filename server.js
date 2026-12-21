@@ -28,7 +28,7 @@ function addMonths(dateStr, months) {
 }
 function hashPassword(pw) {
   const salt = crypto.randomBytes(16).toString('hex');
-  const hash = crypto.scryptSync(String(pw), salt, 64).toString('hex');
+  const hash = crypto.scryptSync(String(pw), salt, 64, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 }).toString('hex');
   return salt + ':' + hash;
 }
 function safeEqual(a, b) {
@@ -39,11 +39,61 @@ function verifyPassword(pw, stored) {
   if (!stored || !stored.includes(':')) return false;
   const [salt, hash] = stored.split(':');
   if (!salt || !hash) return false;
-  const test = crypto.scryptSync(String(pw), salt, 64).toString('hex');
+  const test = crypto.scryptSync(String(pw), salt, 64, SCRYPT).toString('hex');
   return safeEqual(hash, test);
 }
+// scrypt (memory-hard KDF) with explicit cost params: N=16384, r=8, p=1, 64-byte key,
+// 16-byte random salt per password. Comparable class to bcrypt/Argon2id for this scale;
+// no extra native dependency needed.
+const SCRYPT = { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+const COMMON_PW = ['password','password123','12345678','123456789','qwerty123','admin123','demo123','kitchen123','restaurant','tableflow','india123','welcome123','letmein123','abc12345'];
+// Strong policy for NEW passwords only (existing/demo accounts grandfathered).
+function passwordProblem(pw, minLen, contextWords = []) {
+  const p = String(pw || '');
+  if (p.length < minLen) return `Password kam se kam ${minLen} characters ka rakho.`;
+  if (p.length > 200) return 'Password bahut lamba hai.';
+  if (!/[a-z]/.test(p) || !/[A-Z]/.test(p) || !/\d/.test(p)) return 'Password me chhota letter, bada letter aur number — teeno rakho (jaise Table@2026x).';
+  if (COMMON_PW.includes(p.toLowerCase())) return 'Ye password bahut common hai, kuch alag rakho.';
+  for (const w of contextWords) {
+    const word = String(w || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (word.length >= 4 && p.toLowerCase().includes(word)) return 'Password me apna naam/mobile/restaurant ka naam mat rakho.';
+  }
+  return null;
+}
+/* ---- TOTP MFA (RFC 6238, SHA-1, 30s, 6 digits) ---- */
+const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+function base32Encode(buf) {
+  let bits = 0, val = 0, out = '';
+  for (const b of buf) { val = (val << 8) | b; bits += 8; while (bits >= 5) { out += B32[(val >>> (bits - 5)) & 31]; bits -= 5; } }
+  if (bits > 0) out += B32[(val << (5 - bits)) & 31];
+  return out;
+}
+function base32Decode(str) {
+  let bits = 0, val = 0; const out = [];
+  for (const c of String(str).toUpperCase().replace(/[^A-Z2-7]/g, '')) {
+    val = (val << 5) | B32.indexOf(c); bits += 5;
+    if (bits >= 8) { out.push((val >>> (bits - 8)) & 255); bits -= 8; }
+  }
+  return Buffer.from(out);
+}
+function totpCode(secret, atMs = Date.now()) {
+  const counter = Math.floor(atMs / 30000);
+  const msg = Buffer.alloc(8); msg.writeBigUInt64BE(BigInt(counter));
+  const h = crypto.createHmac('sha1', base32Decode(secret)).update(msg).digest();
+  const off = h[h.length - 1] & 15;
+  return String(((h.readUInt32BE(off) & 0x7fffffff) % 1000000)).padStart(6, '0');
+}
+function totpVerify(secret, code) {
+  if (!secret || !/^\d{6}$/.test(String(code || ''))) return false;
+  for (const drift of [-1, 0, 1]) if (safeEqual(totpCode(secret, Date.now() + drift * 30000), String(code))) return true;
+  return false;
+}
+const sha256 = (x) => crypto.createHash('sha256').update(String(x)).digest('hex');
+const SESSION_ABSOLUTE_MS = 7 * 24 * 3600 * 1000; // hard expiry
+const SESSION_IDLE_MS = 12 * 3600 * 1000;          // inactivity timeout
 function signToken(payload) {
-  const body = Buffer.from(JSON.stringify({ ...payload, exp: Date.now() + 7 * 24 * 3600 * 1000 })).toString('base64url');
+  const now = Date.now();
+  const body = Buffer.from(JSON.stringify({ ...payload, iat: payload.iat || now, seen: now, exp: (payload.iat || now) + SESSION_ABSOLUTE_MS })).toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
   return body + '.' + sig;
 }
@@ -58,6 +108,7 @@ function readToken(req) {
   try {
     const p = JSON.parse(Buffer.from(body, 'base64url').toString());
     if (p.exp < Date.now()) return null;
+    if (p.seen && Date.now() - p.seen > SESSION_IDLE_MS) return null; // idle timeout
     return p;
   } catch { return null; }
 }
@@ -92,6 +143,8 @@ function securityHeaders(res) {
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'same-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('X-Permitted-Cross-Domain-Policies', 'none');
   res.setHeader('Content-Security-Policy',
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
     "img-src 'self' data: https:; connect-src 'self'; font-src 'self'; " +
@@ -103,11 +156,16 @@ function sendJson(res, code, obj) {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(body);
 }
+const MAX_BODY = 1_200_000; // photo data-URLs are the largest legit payload
 function readBody(req) {
-  return new Promise((resolve) => {
-    let data = '';
-    req.on('data', (c) => { data += c; if (data.length > 3_000_000) req.destroy(); });
-    req.on('end', () => { try { resolve(JSON.parse(data || '{}')); } catch { resolve({}); } });
+  return new Promise((resolve, reject) => {
+    let data = '', tooBig = false;
+    req.on('data', (c) => { if (data.length <= MAX_BODY) data += c; if (data.length > MAX_BODY) tooBig = true; });
+    req.on('end', () => {
+      if (tooBig) return reject({ code: 413, msg: 'Request too large' });
+      try { resolve(JSON.parse(data || '{}')); } catch { reject({ code: 400, msg: 'Invalid request' }); }
+    });
+    req.on('error', () => reject({ code: tooBig ? 413 : 400, msg: tooBig ? 'Request too large' : 'Invalid request' }));
   });
 }
 async function loginGuard(key) {
@@ -126,6 +184,76 @@ async function loginFailed(key) {
 }
 async function loginOk(key) { await query(`DELETE FROM ${S}login_attempts WHERE key=$1`, [key]); }
 
+function clientIp(req) {
+  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return (fwd || req.socket.remoteAddress || '').slice(0, 64);
+}
+// Structured security audit log. Never pass passwords/tokens/secrets in detail.
+async function logEvent(req, event, auth, detail = '', restaurantId = null) {
+  try {
+    await query(`INSERT INTO ${S}security_events (event,actor_role,actor_id,restaurant_id,detail,ip) VALUES ($1,$2,$3,$4,$5,$6)`,
+      [event, auth?.role || '', String(auth?.username || auth?.restaurantId || ''), restaurantId ?? auth?.restaurantId ?? null,
+       String(detail).replace(/(password|token|secret|authorization)[^\s]*/gi, '$1=[redacted]').slice(0, 300), clientIp(req)]);
+  } catch { /* logging must never break the request */ }
+}
+// DB-backed fixed-window rate limit (survives serverless instances).
+async function rateLimit(key, limit, windowSec) {
+  const now = Date.now();
+  const rows = await query(`SELECT * FROM ${S}rate_limits WHERE key=$1`, [key]);
+  const start = rows[0] ? new Date(rows[0].window_start).getTime() : 0;
+  if (!rows[0] || now - start > windowSec * 1000) {
+    if (rows[0]) await query(`UPDATE ${S}rate_limits SET window_start=$1,count=1 WHERE key=$2`, [new Date(now).toISOString(), key]);
+    else await query(`INSERT INTO ${S}rate_limits (key,window_start,count) VALUES ($1,$2,1)`, [key, new Date(now).toISOString()]);
+    return true;
+  }
+  const count = Number(rows[0].count) + 1;
+  await query(`UPDATE ${S}rate_limits SET count=$1 WHERE key=$2`, [count, key]);
+  return count <= limit;
+}
+// Verify token_version against DB so logout/password-change revokes old sessions.
+async function resolveAuth(req, res) {
+  const auth = readToken(req);
+  if (!auth) return null;
+  try {
+    let row = null;
+    if (auth.role === 'superadmin') row = (await query(`SELECT token_version FROM ${S}super_admins WHERE username=$1`, [auth.username]))[0];
+    else if (auth.role === 'owner') row = (await query(`SELECT token_version FROM ${S}restaurants WHERE id=$1`, [auth.restaurantId]))[0];
+    else if (auth.role === 'kitchen') row = auth.userId
+      ? (await query(`SELECT token_version FROM ${S}kitchen_users WHERE id=$1`, [auth.userId]))[0]
+      : (await query(`SELECT token_version FROM ${S}kitchen_users WHERE username=$1`, [auth.username]))[0];
+    if (!row || Number(row.token_version || 0) !== Number(auth.tv || 0)) return null;
+  } catch { return null; }
+  // Sliding idle window: refresh cookie at most hourly.
+  if (res && auth.seen && Date.now() - auth.seen > 3600 * 1000) setSession(res, auth);
+  return auth;
+}
+async function bumpTokenVersion(auth) {
+  if (!auth) return;
+  if (auth.role === 'superadmin') await query(`UPDATE ${S}super_admins SET token_version=token_version+1 WHERE username=$1`, [auth.username]);
+  else if (auth.role === 'owner') await query(`UPDATE ${S}restaurants SET token_version=token_version+1 WHERE id=$1`, [auth.restaurantId]);
+  else if (auth.role === 'kitchen') await query(`UPDATE ${S}kitchen_users SET token_version=token_version+1 WHERE username=$1`, [auth.username]);
+}
+// MFA check at login: returns null if OK, else error object to send.
+async function mfaGate(req, account, body, label) {
+  if (!account || !Number(account.mfa_enabled)) return null;
+  const code = String(body.mfaCode || '').trim();
+  if (!code) return { code: 401, body: { error: 'Authenticator app ka 6-digit code dalo.', mfaRequired: true } };
+  if (totpVerify(account.mfa_secret, code)) return null;
+  // recovery code (single use)
+  let codes = [];
+  try { codes = JSON.parse(account.mfa_recovery || '[]'); } catch {}
+  const idx = codes.indexOf(sha256(code.toUpperCase()));
+  if (idx >= 0) {
+    codes.splice(idx, 1);
+    const table = label === 'superadmin' ? 'super_admins' : label === 'owner' ? 'restaurants' : 'kitchen_users';
+    await query(`UPDATE ${S}${table} SET mfa_recovery=$1 WHERE id=$2`, [JSON.stringify(codes), account.id]);
+    await logEvent(req, 'mfa_recovery_used', { role: label, username: account.username || '' }, '', account.restaurant_id || account.id || null);
+    return null;
+  }
+  await logEvent(req, 'mfa_failed', { role: label, username: account.username || '' }, '', account.restaurant_id || null);
+  return { code: 401, body: { error: 'MFA code galat hai.', mfaRequired: true } };
+}
+
 async function getSetting(key, fallback) {
   const rows = await query(`SELECT value FROM ${S}settings WHERE key=$1`, [key]);
   return rows[0] ? rows[0].value : fallback;
@@ -143,14 +271,36 @@ async function uniqueTableCode(q) {
   }
   return randomCode(12);
 }
-async function ordersWithItems(restaurantId, activeOnly) {
+async function ordersWithItems(restaurantId, activeOnly, limit = 100, offset = 0) {
+  const lim = Math.max(1, Math.min(200, parseInt(limit) || 100));
+  const off = Math.max(0, parseInt(offset) || 0);
   const orders = await query(
-    `SELECT * FROM ${S}orders WHERE restaurant_id=$1 ${activeOnly ? "AND status NOT IN ('Served','Rejected')" : ''} ORDER BY id DESC LIMIT 200`,
-    [restaurantId]);
+    `SELECT * FROM ${S}orders WHERE restaurant_id=$1 ${activeOnly ? "AND status NOT IN ('Served','Rejected')" : ''} ORDER BY id DESC LIMIT $2 OFFSET $3`,
+    [restaurantId, lim, off]);
   if (!orders.length) return [];
   const ids = orders.map((o) => o.id);
   const items = await query(`SELECT * FROM ${S}order_items WHERE order_id IN (${ids.map((_, i) => '$' + (i + 1)).join(',')})`, ids);
   return orders.map((o) => ({ ...o, items: items.filter((i) => i.order_id === o.id) }));
+}
+
+// Validate an uploaded photo data-URL by magic bytes (declared MIME must match content).
+// SVG/HTML/script payloads are rejected outright. Returns error string or null.
+function photoProblem(photoUrl) {
+  if (!photoUrl) return null;
+  const v = String(photoUrl);
+  if (v.startsWith('/img/')) return /^\/img\/[a-z0-9._-]+$/i.test(v) ? null : 'Bad photo path';
+  if (v.startsWith('https://')) return v.length <= 500 ? null : 'Photo link too long';
+  const m = v.match(/^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=]+)$/);
+  if (!m) return 'Photo must be a PNG, JPG, WebP or GIF image (SVG/HTML not allowed)';
+  let buf;
+  try { buf = Buffer.from(m[2], 'base64'); } catch { return 'Photo file is damaged'; }
+  if (buf.length > 600 * 1024) return 'Photo is too large (max 600 KB after compression)';
+  const isPng = buf.length > 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+  const isJpeg = buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+  const isGif = buf.length > 6 && buf.toString('ascii', 0, 6).startsWith('GIF8');
+  const isWebp = buf.length > 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP';
+  const ok = { png: isPng, jpeg: isJpeg, jpg: isJpeg, gif: isGif, webp: isWebp }[m[1]];
+  return ok ? null : 'Photo file type does not match its content';
 }
 
 /* ---------------- demo seed (idempotent) ---------------- */
@@ -198,10 +348,18 @@ function ensureInit() {
 async function api(req, res, url) {
   const p = url.pathname;
   const method = req.method;
-  const body = method === 'POST' ? await readBody(req) : {};
-  const auth = readToken(req);
+  let body = {};
+  if (method === 'POST') {
+    try { body = await readBody(req); }
+    catch (e) { return sendJson(res, e.code || 400, { error: e.msg || 'Invalid request' }); }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return sendJson(res, 400, { error: 'Invalid request' });
+  }
+  const auth = await resolveAuth(req, res);
   const needRole = (...roles) => {
-    if (!auth || !roles.includes(auth.role)) { sendJson(res, 401, { error: 'Login required' }); return false; }
+    if (!auth || !roles.includes(auth.role)) {
+      logEvent(req, 'permission_denied', auth, `${method} ${p}`);
+      sendJson(res, 401, { error: 'Login required' }); return false;
+    }
     return true;
   };
 
@@ -214,10 +372,15 @@ async function api(req, res, url) {
   }
   let m = p.match(/^\/api\/menu\/([^/]+)\/([^/]+)$/);
   if (m && method === 'GET') {
+    if (!(await rateLimit('menu:' + clientIp(req), 300, 300))) return sendJson(res, 429, { error: 'Too many requests. Thoda ruk kar try karo.' });
     const r = (await query(`SELECT * FROM ${S}restaurants WHERE slug=$1`, [decodeURIComponent(m[1])]))[0];
     if (!r) return sendJson(res, 404, { error: 'Restaurant not found' });
     const t = (await query(`SELECT * FROM ${S}dining_tables WHERE restaurant_id=$1 AND code=$2`, [r.id, decodeURIComponent(m[2])]))[0];
-    if (!t) return sendJson(res, 404, { error: 'Table not found. Please scan the QR code on your table again.' });
+    if (!t) {
+      // QR-code guessing / enumeration brake
+      if (!(await rateLimit('qr-fail:' + clientIp(req), 30, 600))) await logEvent(req, 'qr_enumeration_suspected', null, 'slug=' + r.slug, r.id);
+      return sendJson(res, 404, { error: 'Table not found. Please scan the QR code on your table again.' });
+    }
     const items = await query(`SELECT id,name,price,photo_url,stock,category,veg FROM ${S}menu_items WHERE restaurant_id=$1 AND is_active=1 ORDER BY category,name`, [r.id]);
     return sendJson(res, 200, {
       restaurant: { name: r.name, slug: r.slug }, table: { label: t.label, code: t.code },
@@ -226,7 +389,10 @@ async function api(req, res, url) {
   }
   if (p === '/api/order' && method === 'POST') {
     const { slug, code, items, note, deviceId } = body;
-    if (!Array.isArray(items) || !items.length) return sendJson(res, 400, { error: 'Cart is empty' });
+    const idemKey = /^[A-Za-z0-9_-]{8,80}$/.test(String(body.idempotencyKey || '')) ? String(body.idempotencyKey) : null;
+    if (!Array.isArray(items) || !items.length || items.length > 50) return sendJson(res, 400, { error: 'Cart is empty or too large' });
+    if (typeof slug !== 'string' || typeof code !== 'string' || slug.length > 60 || code.length > 40) return sendJson(res, 400, { error: 'Invalid table link' });
+    if (!(await rateLimit('order-ip:' + clientIp(req), 60, 600))) return sendJson(res, 429, { error: 'Too many orders in a short time. Please wait a few minutes.' });
     try {
       const result = await tx(async (q) => {
         const r = (await q(`SELECT * FROM ${S}restaurants WHERE slug=$1`, [slug]))[0];
@@ -234,15 +400,27 @@ async function api(req, res, url) {
         if (!effectiveActive(r)) throw { code: 403, msg: 'Sorry, online ordering is paused for this restaurant right now. Please ask our staff.' };
         const t = (await q(`SELECT * FROM ${S}dining_tables WHERE restaurant_id=$1 AND code=$2`, [r.id, code]))[0];
         if (!t) throw { code: 404, msg: 'Table not found' };
+        // Idempotency: same key = same order, no double stock decrement.
+        if (idemKey) {
+          const prev = (await q(`SELECT * FROM ${S}orders WHERE restaurant_id=$1 AND idempotency_key=$2`, [r.id, idemKey]))[0];
+          if (prev) return { orderId: prev.id, total: prev.total, tableLabel: prev.table_label, statusToken: orderStatusToken(prev.id), duplicate: true };
+        }
         // rate limit: max 5 orders per table+device in 10 minutes
         const recent = await q(
           `SELECT COUNT(*) AS c FROM ${S}orders WHERE table_id=$1 AND device_id=$2 AND created_at > $3`,
           [t.id, String(deviceId || ''), new Date(Date.now() - 10 * 60 * 1000).toISOString()]);
-        if (Number(recent[0].c) >= 5) throw { code: 429, msg: 'Too many orders in a short time. Please wait a few minutes or ask our staff.' };
+        if (Number(recent[0].c) >= 5) { logEvent(req, 'order_rate_limited', null, 'table=' + t.label, r.id); throw { code: 429, msg: 'Too many orders in a short time. Please wait a few minutes or ask our staff.' }; }
         let total = 0;
         const lines = [];
+        const merged = new Map();
         for (const it of items) {
-          const qty = Math.max(1, Math.min(20, parseInt(it.qty) || 1));
+          const itemId = Number(it && it.itemId), qtyRaw = Number(it && it.qty);
+          if (!Number.isInteger(itemId) || itemId <= 0 || !Number.isInteger(qtyRaw) || qtyRaw < 1 || qtyRaw > 20) throw { code: 400, msg: 'Invalid item or quantity' };
+          merged.set(itemId, Math.min(20, (merged.get(itemId) || 0) + qtyRaw));
+        }
+        for (const [mergedId, mergedQty] of merged) {
+          const it = { itemId: mergedId };
+          const qty = mergedQty;
           const rows = mode === 'postgres'
             ? await q(`SELECT * FROM ${S}menu_items WHERE id=$1 AND restaurant_id=$2 AND is_active=1 FOR UPDATE`, [it.itemId, r.id])
             : await q(`SELECT * FROM ${S}menu_items WHERE id=$1 AND restaurant_id=$2 AND is_active=1`, [it.itemId, r.id]);
@@ -254,9 +432,9 @@ async function api(req, res, url) {
           lines.push({ itemId: item.id, name: item.name, price: Number(item.price), qty });
         }
         const o = await q(
-          `INSERT INTO ${S}orders (restaurant_id,table_id,table_label,status,note,total,device_id,created_at,updated_at)
-           VALUES ($1,$2,$3,'Placed',$4,$5,$6,$7,$7) RETURNING id`,
-          [r.id, t.id, t.label, String(note || '').slice(0, 300), total, String(deviceId || ''), new Date().toISOString()]);
+          `INSERT INTO ${S}orders (restaurant_id,table_id,table_label,status,note,total,device_id,created_at,updated_at,idempotency_key)
+           VALUES ($1,$2,$3,'Placed',$4,$5,$6,$7,$7,$8) RETURNING id`,
+          [r.id, t.id, t.label, String(note || '').slice(0, 300), total, String(deviceId || '').slice(0, 80), new Date().toISOString(), idemKey]);
         for (const l of lines) {
           await q(`INSERT INTO ${S}order_items (order_id,item_id,name,price,qty) VALUES ($1,$2,$3,$4,$5)`,
             [o[0].id, l.itemId, l.name, l.price, l.qty]);
@@ -285,13 +463,16 @@ async function api(req, res, url) {
 
   /* ---- owner register / login ---- */
   if (p === '/api/owner/register' && method === 'POST') {
+    if (!(await rateLimit('register:' + clientIp(req), 5, 3600))) return sendJson(res, 429, { error: 'Too many signups. Thoda ruk kar try karo.' });
     const { restaurantName, ownerName, mobile, password } = body;
     if (String(restaurantName || '').length > 80 || String(ownerName || '').length > 60 || String(password || '').length > 200) {
       return sendJson(res, 400, { error: 'Name or password is too long' });
     }
-    if (!restaurantName || !ownerName || !/^\d{10}$/.test(String(mobile || '')) || String(password || '').length < 6) {
-      return sendJson(res, 400, { error: 'Fill restaurant name, your name, 10-digit mobile and a password of 6+ characters.' });
+    if (!restaurantName || !ownerName || !/^\d{10}$/.test(String(mobile || ''))) {
+      return sendJson(res, 400, { error: 'Fill restaurant name, your name and 10-digit mobile.' });
     }
+    const pwProblem = passwordProblem(password, 10, [mobile, ownerName, restaurantName]);
+    if (pwProblem) return sendJson(res, 400, { error: pwProblem });
     const dup = await query(`SELECT id FROM ${S}restaurants WHERE mobile=$1`, [mobile]);
     if (dup[0]) return sendJson(res, 409, { error: 'This mobile number already has an account. Please log in.' });
     let slug = slugify(restaurantName);
@@ -304,30 +485,88 @@ async function api(req, res, url) {
     for (let i = 1; i <= 4; i++) {
       await query(`INSERT INTO ${S}dining_tables (restaurant_id,label,code) VALUES ($1,$2,$3)`, [r[0].id, 'Table ' + i, await uniqueTableCode(query)]);
     }
-    setSession(res, { role: 'owner', restaurantId: r[0].id });
+    await logEvent(req, 'restaurant_registered', { role: 'owner' }, 'slug=' + slug, r[0].id);
+    setSession(res, { role: 'owner', restaurantId: r[0].id, tv: 0 });
     return sendJson(res, 200, { ok: true, slug, note: 'Account created. Your restaurant stays inactive until the system owner activates your subscription.' });
   }
   if (p === '/api/owner/login' && method === 'POST') {
+    if (!(await rateLimit('login-ip:' + clientIp(req), 30, 600))) return sendJson(res, 429, { error: 'Too many login attempts. Thoda ruk kar try karo.' });
     const key = 'owner:' + body.mobile;
-    const locked = await loginGuard(key); if (locked) return sendJson(res, 429, { error: locked });
+    const locked = await loginGuard(key); if (locked) { await logEvent(req, 'login_lockout', { role: 'owner' }, 'mobile ending ' + String(body.mobile || '').slice(-2)); return sendJson(res, 429, { error: locked }); }
     const r = (await query(`SELECT * FROM ${S}restaurants WHERE mobile=$1`, [body.mobile]))[0];
-    if (!r || !verifyPassword(body.password || '', r.password_hash)) { await loginFailed(key); return sendJson(res, 401, { error: 'Wrong mobile number or password' }); }
+    if (!r || !verifyPassword(body.password || '', r.password_hash)) { await loginFailed(key); await logEvent(req, 'login_failed', { role: 'owner' }, 'mobile ending ' + String(body.mobile || '').slice(-2), r?.id); return sendJson(res, 401, { error: 'Wrong mobile number or password' }); }
+    const mfa = await mfaGate(req, r, body, 'owner'); if (mfa) return sendJson(res, mfa.code, mfa.body);
     await loginOk(key);
-    setSession(res, { role: 'owner', restaurantId: r.id });
+    await logEvent(req, 'login_success', { role: 'owner' }, '', r.id);
+    setSession(res, { role: 'owner', restaurantId: r.id, tv: Number(r.token_version || 0) });
     return sendJson(res, 200, { ok: true });
   }
   if (p === '/api/kitchen/login' && method === 'POST') {
+    if (!(await rateLimit('login-ip:' + clientIp(req), 30, 600))) return sendJson(res, 429, { error: 'Too many login attempts. Thoda ruk kar try karo.' });
     const key = 'kitchen:' + body.username;
-    const locked = await loginGuard(key); if (locked) return sendJson(res, 429, { error: locked });
+    const locked = await loginGuard(key); if (locked) { await logEvent(req, 'login_lockout', { role: 'kitchen', username: String(body.username || '').slice(0, 40) }); return sendJson(res, 429, { error: locked }); }
     const u = (await query(`SELECT * FROM ${S}kitchen_users WHERE username=$1`, [body.username]))[0];
-    if (!u || !verifyPassword(body.password || '', u.password_hash)) { await loginFailed(key); return sendJson(res, 401, { error: 'Wrong username or password' }); }
+    if (!u || !verifyPassword(body.password || '', u.password_hash)) { await loginFailed(key); await logEvent(req, 'login_failed', { role: 'kitchen', username: String(body.username || '').slice(0, 40) }, '', u?.restaurant_id); return sendJson(res, 401, { error: 'Wrong username or password' }); }
+    const mfa = await mfaGate(req, u, body, 'kitchen'); if (mfa) return sendJson(res, mfa.code, mfa.body);
     await loginOk(key);
-    setSession(res, { role: 'kitchen', restaurantId: u.restaurant_id, username: u.username });
+    await logEvent(req, 'login_success', { role: 'kitchen', username: u.username }, '', u.restaurant_id);
+    setSession(res, { role: 'kitchen', restaurantId: u.restaurant_id, username: u.username, userId: u.id, tv: Number(u.token_version || 0) });
     return sendJson(res, 200, { ok: true });
   }
   if (p === '/api/logout' && method === 'POST') {
+    if (auth) { await bumpTokenVersion(auth); await logEvent(req, 'logout_sessions_revoked', auth); }
     res.setHeader('Set-Cookie', `qr_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${IS_PROD ? '; Secure' : ''}`);
     return sendJson(res, 200, { ok: true });
+  }
+  /* ---- MFA enrollment (owner / superadmin / kitchen) ---- */
+  if (p.startsWith('/api/mfa/')) {
+    if (!needRole('owner', 'superadmin', 'kitchen')) return;
+    const table = auth.role === 'superadmin' ? 'super_admins' : auth.role === 'owner' ? 'restaurants' : 'kitchen_users';
+    const account = auth.role === 'superadmin'
+      ? (await query(`SELECT * FROM ${S}super_admins WHERE username=$1`, [auth.username]))[0]
+      : auth.role === 'owner'
+        ? (await query(`SELECT * FROM ${S}restaurants WHERE id=$1`, [auth.restaurantId]))[0]
+        : (await query(`SELECT * FROM ${S}kitchen_users WHERE username=$1`, [auth.username]))[0];
+    if (!account) return sendJson(res, 401, { error: 'Login required' });
+    if (p === '/api/mfa/status' && method === 'GET') return sendJson(res, 200, { enabled: !!Number(account.mfa_enabled) });
+    if (p === '/api/mfa/setup' && method === 'POST') {
+      if (Number(account.mfa_enabled)) return sendJson(res, 409, { error: 'MFA already on hai. Pehle band karo, phir naya setup karo.' });
+      const secret = base32Encode(crypto.randomBytes(20));
+      await query(`UPDATE ${S}${table} SET mfa_secret=$1, mfa_enabled=0 WHERE id=$2`, [secret, account.id]);
+      const label = encodeURIComponent('Tableflow:' + (auth.username || account.mobile || 'owner'));
+      const otpauth = `otpauth://totp/${label}?secret=${secret}&issuer=Tableflow&digits=6&period=30`;
+      return sendJson(res, 200, { secret, otpauth, qr: await QRCode.toDataURL(otpauth, { width: 256, margin: 2 }) });
+    }
+    if (p === '/api/mfa/verify' && method === 'POST') {
+      if (!account.mfa_secret || !totpVerify(account.mfa_secret, body.code)) return sendJson(res, 400, { error: 'Code galat hai. Authenticator app ka naya code dalo.' });
+      const recovery = Array.from({ length: 8 }, () => randomCode(4) + '-' + randomCode(4));
+      await query(`UPDATE ${S}${table} SET mfa_enabled=1, mfa_recovery=$1 WHERE id=$2`, [JSON.stringify(recovery.map((c) => sha256(c))), account.id]);
+      await logEvent(req, 'mfa_enabled', auth);
+      return sendJson(res, 200, { ok: true, recoveryCodes: recovery });
+    }
+    if (p === '/api/mfa/disable' && method === 'POST') {
+      if (!verifyPassword(body.password || '', account.password_hash)) return sendJson(res, 401, { error: 'Password galat hai' });
+      if (Number(account.mfa_enabled) && !totpVerify(account.mfa_secret, body.code)) return sendJson(res, 400, { error: 'MFA code galat hai' });
+      await query(`UPDATE ${S}${table} SET mfa_secret=NULL, mfa_enabled=0, mfa_recovery=NULL WHERE id=$1`, [account.id]);
+      await logEvent(req, 'mfa_disabled', auth);
+      return sendJson(res, 200, { ok: true });
+    }
+    return sendJson(res, 404, { error: 'Not found' });
+  }
+  /* ---- change own password (owner / superadmin) ---- */
+  if (p === '/api/change-password' && method === 'POST') {
+    if (!needRole('owner', 'superadmin')) return;
+    const table = auth.role === 'superadmin' ? 'super_admins' : 'restaurants';
+    const account = auth.role === 'superadmin'
+      ? (await query(`SELECT * FROM ${S}super_admins WHERE username=$1`, [auth.username]))[0]
+      : (await query(`SELECT * FROM ${S}restaurants WHERE id=$1`, [auth.restaurantId]))[0];
+    if (!account || !verifyPassword(body.currentPassword || '', account.password_hash)) return sendJson(res, 401, { error: 'Current password galat hai' });
+    const problem = passwordProblem(body.newPassword, 10, [account.mobile, account.username, account.name]);
+    if (problem) return sendJson(res, 400, { error: problem });
+    await query(`UPDATE ${S}${table} SET password_hash=$1, token_version=token_version+1 WHERE id=$2`, [hashPassword(body.newPassword), account.id]);
+    await logEvent(req, 'password_changed_sessions_revoked', auth);
+    res.setHeader('Set-Cookie', `qr_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${IS_PROD ? '; Secure' : ''}`);
+    return sendJson(res, 200, { ok: true, note: 'Password badal gaya. Sab jagah se logout ho gaya hai, naya password se login karo.' });
   }
   if (p === '/api/me' && method === 'GET') {
     if (!auth) return sendJson(res, 200, { role: null });
@@ -346,18 +585,20 @@ async function api(req, res, url) {
     }
     if (p === '/api/owner/menu/save' && method === 'POST') {
       const { id, name, price, photoUrl, stock, category, veg } = body;
-      if (!name || !(parseInt(price) > 0)) return sendJson(res, 400, { error: 'Item name and price are required' });
+      if (!name || !(parseInt(price) > 0) || parseInt(price) > 100000) return sendJson(res, 400, { error: 'Item name and a valid price (max ₹1,00,000) are required' });
       if (String(name).length > 120 || String(category || '').length > 60) return sendJson(res, 400, { error: 'Item name or category is too long' });
-      if (photoUrl && String(photoUrl).length > 800000) return sendJson(res, 400, { error: 'Photo is too large' });
-      if (photoUrl && !/^(\/img\/|data:image\/(png|jpeg|jpg|webp|gif);base64,|https:\/\/)/.test(String(photoUrl))) {
-        return sendJson(res, 400, { error: 'Photo must be an uploaded image or an https image link' });
-      }
+      if (!(await rateLimit('menu-save:' + rid, 120, 3600))) return sendJson(res, 429, { error: 'Too many changes. Thoda ruk kar try karo.' });
+      const pProblem = photoProblem(photoUrl);
+      if (pProblem) return sendJson(res, 400, { error: pProblem });
       if (id) {
+        const before = (await query(`SELECT price,name FROM ${S}menu_items WHERE id=$1 AND restaurant_id=$2`, [id, rid]))[0];
+        if (!before) return sendJson(res, 404, { error: 'Item not found' });
         await query(`UPDATE ${S}menu_items SET name=$1,price=$2,photo_url=$3,stock=$4,category=$5,veg=$6 WHERE id=$7 AND restaurant_id=$8`,
-          [name, parseInt(price), photoUrl || '', Math.max(0, parseInt(stock) || 0), category || 'Main Course', veg ? 1 : 0, id, rid]);
+          [name, parseInt(price), photoUrl || '', Math.max(0, Math.min(100000, parseInt(stock) || 0)), category || 'Main Course', veg ? 1 : 0, id, rid]);
+        if (Number(before.price) !== parseInt(price)) await logEvent(req, 'menu_price_changed', auth, `${before.name}: ${before.price} -> ${parseInt(price)}`, rid);
       } else {
         await query(`INSERT INTO ${S}menu_items (restaurant_id,name,price,photo_url,stock,category,veg) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-          [rid, name, parseInt(price), photoUrl || '', Math.max(0, parseInt(stock) || 0), category || 'Main Course', veg ? 1 : 0]);
+          [rid, name, parseInt(price), photoUrl || '', Math.max(0, Math.min(100000, parseInt(stock) || 0)), category || 'Main Course', veg ? 1 : 0]);
       }
       return sendJson(res, 200, { ok: true });
     }
@@ -388,29 +629,43 @@ async function api(req, res, url) {
     }
     if (p === '/api/owner/tables/delete' && method === 'POST') {
       await query(`DELETE FROM ${S}dining_tables WHERE id=$1 AND restaurant_id=$2`, [body.id, rid]);
+      await logEvent(req, 'table_deleted', auth, 'tableId=' + body.id, rid);
       return sendJson(res, 200, { ok: true });
     }
+    if (p === '/api/owner/tables/regenerate' && method === 'POST') {
+      // Revoke old QR code immediately and issue a fresh permanent code.
+      const t = (await query(`SELECT * FROM ${S}dining_tables WHERE id=$1 AND restaurant_id=$2`, [body.id, rid]))[0];
+      if (!t) return sendJson(res, 404, { error: 'Table not found' });
+      const code = await uniqueTableCode(query);
+      await query(`UPDATE ${S}dining_tables SET code=$1 WHERE id=$2 AND restaurant_id=$3`, [code, body.id, rid]);
+      await logEvent(req, 'qr_code_regenerated', auth, 'table=' + t.label, rid);
+      return sendJson(res, 200, { ok: true, code, note: 'Purana QR band ho gaya hai. Naya QR print karke table par lagao.' });
+    }
     if (p === '/api/owner/orders' && method === 'GET') {
-      return sendJson(res, 200, { orders: await ordersWithItems(rid, false) });
+      return sendJson(res, 200, { orders: await ordersWithItems(rid, false, url.searchParams.get('limit'), url.searchParams.get('offset')) });
     }
     if (p === '/api/owner/kitchen-users' && method === 'GET') {
       return sendJson(res, 200, { users: await query(`SELECT id,username,created_at FROM ${S}kitchen_users WHERE restaurant_id=$1 ORDER BY id`, [rid]) });
     }
     if (p === '/api/owner/kitchen-users/save' && method === 'POST') {
       const { id, username, password } = body;
+      const kProblem = passwordProblem(password, 8, [username]);
+      if (kProblem) return sendJson(res, 400, { error: kProblem });
       if (id) {
-        if (String(password || '').length < 6) return sendJson(res, 400, { error: 'Password must be 6+ characters' });
-        await query(`UPDATE ${S}kitchen_users SET password_hash=$1 WHERE id=$2 AND restaurant_id=$3`, [hashPassword(password), id, rid]);
+        await query(`UPDATE ${S}kitchen_users SET password_hash=$1, token_version=token_version+1 WHERE id=$2 AND restaurant_id=$3`, [hashPassword(password), id, rid]);
+        await logEvent(req, 'kitchen_password_reset', auth, 'kitchenUserId=' + id, rid);
       } else {
-        if (!username || String(username).length > 40 || String(password || '').length < 6 || String(password).length > 200) return sendJson(res, 400, { error: 'Username and password (6+) required' });
+        if (!username || String(username).length > 40 || !/^[A-Za-z0-9_.-]+$/.test(String(username))) return sendJson(res, 400, { error: 'Username sirf letters, numbers, dot, dash, underscore rakho' });
         const dup = await query(`SELECT id FROM ${S}kitchen_users WHERE username=$1`, [username]);
         if (dup[0]) return sendJson(res, 409, { error: 'This kitchen username is already taken. Choose another.' });
         await query(`INSERT INTO ${S}kitchen_users (restaurant_id,username,password_hash) VALUES ($1,$2,$3)`, [rid, username, hashPassword(password)]);
+        await logEvent(req, 'kitchen_login_created', auth, 'username=' + username, rid);
       }
       return sendJson(res, 200, { ok: true });
     }
     if (p === '/api/owner/kitchen-users/delete' && method === 'POST') {
       await query(`DELETE FROM ${S}kitchen_users WHERE id=$1 AND restaurant_id=$2`, [body.id, rid]);
+      await logEvent(req, 'kitchen_login_deleted', auth, 'kitchenUserId=' + body.id, rid);
       return sendJson(res, 200, { ok: true });
     }
     return sendJson(res, 404, { error: 'Not found' });
@@ -431,6 +686,8 @@ async function api(req, res, url) {
         await tx(async (q) => {
           const o = (await q(`SELECT * FROM ${S}orders WHERE id=$1 AND restaurant_id=$2`, [orderId, rid]))[0];
           if (!o) throw { code: 404, msg: 'Order not found' };
+          const transitions = { Placed: ['Confirmed', 'Rejected'], Confirmed: ['Preparing', 'Rejected'], Preparing: ['Ready'], Ready: ['Served'], Served: [], Rejected: [] };
+          if (!(transitions[o.status] || []).includes(status)) throw { code: 409, msg: `Order is already ${o.status}` };
           if (status === 'Rejected' && o.status !== 'Rejected') {
             const items = await q(`SELECT * FROM ${S}order_items WHERE order_id=$1`, [orderId]);
             for (const i of items) {
@@ -457,18 +714,24 @@ async function api(req, res, url) {
   if (p === '/api/superadmin/setup' && method === 'POST') {
     const rows = await query(`SELECT id FROM ${S}super_admins LIMIT 1`);
     if (rows[0]) return sendJson(res, 409, { error: 'Super admin account already exists. Please log in.' });
-    if (!body.username || String(body.password || '').length < 8) return sendJson(res, 400, { error: 'Username and password (8+ characters) required' });
+    if (!body.username || String(body.username).length > 40) return sendJson(res, 400, { error: 'Username required' });
+    const sProblem = passwordProblem(body.password, 10, [body.username]);
+    if (sProblem) return sendJson(res, 400, { error: sProblem });
     await query(`INSERT INTO ${S}super_admins (username,password_hash) VALUES ($1,$2)`, [body.username, hashPassword(body.password)]);
-    setSession(res, { role: 'superadmin', username: body.username });
+    await logEvent(req, 'superadmin_created', { role: 'superadmin', username: body.username });
+    setSession(res, { role: 'superadmin', username: body.username, tv: 0 });
     return sendJson(res, 200, { ok: true });
   }
   if (p === '/api/superadmin/login' && method === 'POST') {
+    if (!(await rateLimit('login-ip:' + clientIp(req), 30, 600))) return sendJson(res, 429, { error: 'Too many login attempts. Thoda ruk kar try karo.' });
     const key = 'super:' + body.username;
-    const locked = await loginGuard(key); if (locked) return sendJson(res, 429, { error: locked });
+    const locked = await loginGuard(key); if (locked) { await logEvent(req, 'login_lockout', { role: 'superadmin', username: String(body.username || '').slice(0, 40) }); return sendJson(res, 429, { error: locked }); }
     const u = (await query(`SELECT * FROM ${S}super_admins WHERE username=$1`, [body.username]))[0];
-    if (!u || !verifyPassword(body.password || '', u.password_hash)) { await loginFailed(key); return sendJson(res, 401, { error: 'Wrong username or password' }); }
+    if (!u || !verifyPassword(body.password || '', u.password_hash)) { await loginFailed(key); await logEvent(req, 'login_failed', { role: 'superadmin', username: String(body.username || '').slice(0, 40) }); return sendJson(res, 401, { error: 'Wrong username or password' }); }
+    const mfa = await mfaGate(req, u, body, 'superadmin'); if (mfa) return sendJson(res, mfa.code, mfa.body);
     await loginOk(key);
-    setSession(res, { role: 'superadmin', username: u.username });
+    await logEvent(req, 'login_success', { role: 'superadmin', username: u.username });
+    setSession(res, { role: 'superadmin', username: u.username, tv: Number(u.token_version || 0) });
     return sendJson(res, 200, { ok: true });
   }
   if (p.startsWith('/api/superadmin/')) {
@@ -479,7 +742,7 @@ async function api(req, res, url) {
       for (const r of rows) {
         const oc = await query(`SELECT COUNT(*) AS c, COALESCE(SUM(total),0) AS sales FROM ${S}orders WHERE restaurant_id=$1`, [r.id]);
         const pay = await query(`SELECT COALESCE(SUM(amount),0) AS collected FROM ${S}payments WHERE restaurant_id=$1`, [r.id]);
-        const { password_hash, ...safe } = r;
+        const { password_hash, mfa_secret, mfa_recovery, ...safe } = r;
         out.push({ ...safe, active: effectiveActive(r), orderCount: Number(oc[0].c), sales: Number(oc[0].sales), collected: Number(pay[0].collected) });
       }
       return sendJson(res, 200, {
@@ -490,18 +753,22 @@ async function api(req, res, url) {
     }
     if (p === '/api/superadmin/default-price' && method === 'POST') {
       const price = parseInt(body.price);
-      if (!(price >= 0)) return sendJson(res, 400, { error: 'Bad price' });
+      if (!(price >= 0) || price > 1000000) return sendJson(res, 400, { error: 'Bad price' });
       await setSetting('default_price', price);
+      await logEvent(req, 'default_price_changed', auth, 'price=' + price);
       return sendJson(res, 200, { ok: true });
     }
     if (p === '/api/superadmin/restaurant/update' && method === 'POST') {
       const { id, monthlyPrice, paidUntil, status } = body;
       const r = (await query(`SELECT * FROM ${S}restaurants WHERE id=$1`, [id]))[0];
       if (!r) return sendJson(res, 404, { error: 'Not found' });
+      if (monthlyPrice != null && (!(parseInt(monthlyPrice) >= 0) || parseInt(monthlyPrice) > 1000000)) return sendJson(res, 400, { error: 'Bad price' });
+      if (paidUntil && !/^\d{4}-\d{2}-\d{2}$/.test(String(paidUntil))) return sendJson(res, 400, { error: 'Bad date' });
       await query(`UPDATE ${S}restaurants SET monthly_price=$1, paid_until=$2, status=$3 WHERE id=$4`,
         [monthlyPrice != null ? parseInt(monthlyPrice) : r.monthly_price,
          paidUntil !== undefined ? (paidUntil || null) : r.paid_until,
          status ? (status === 'active' ? 'active' : 'inactive') : r.status, id]);
+      await logEvent(req, 'subscription_updated', auth, `restaurant=${r.slug} price=${monthlyPrice ?? r.monthly_price} status=${status || r.status}`, r.id);
       return sendJson(res, 200, { ok: true });
     }
     if (p === '/api/superadmin/restaurant/mark-paid' && method === 'POST') {
@@ -515,6 +782,7 @@ async function api(req, res, url) {
         await q(`INSERT INTO ${S}payments (restaurant_id,amount,months) VALUES ($1,$2,$3)`, [r.id, amount, months]);
         await q(`UPDATE ${S}restaurants SET status='active', paid_until=$1 WHERE id=$2`, [until, r.id]);
       });
+      await logEvent(req, 'subscription_mark_paid', auth, `restaurant=${r.slug} amount=${amount} months=${months}`, r.id);
       return sendJson(res, 200, { ok: true, amount, paidUntil: until });
     }
     if (p === '/api/superadmin/restaurant/detail' && method === 'GET') {
@@ -528,8 +796,15 @@ async function api(req, res, url) {
       return sendJson(res, 200, { restaurant: { ...r, active: effectiveActive(r) }, items, tables, orders: orders.slice(0, 50), payments });
     }
     if (p === '/api/superadmin/restaurant/delete' && method === 'POST') {
+      const r = (await query(`SELECT slug FROM ${S}restaurants WHERE id=$1`, [body.id]))[0];
       await query(`DELETE FROM ${S}restaurants WHERE id=$1`, [body.id]);
+      await logEvent(req, 'restaurant_deleted', auth, 'slug=' + (r?.slug || body.id));
       return sendJson(res, 200, { ok: true });
+    }
+    if (p === '/api/superadmin/security-events' && method === 'GET') {
+      const limit = Math.max(1, Math.min(200, parseInt(url.searchParams.get('limit')) || 100));
+      const events = await query(`SELECT id,event,actor_role,actor_id,restaurant_id,detail,ip,created_at FROM ${S}security_events ORDER BY id DESC LIMIT $1`, [limit]);
+      return sendJson(res, 200, { events });
     }
     return sendJson(res, 404, { error: 'Not found' });
   }
@@ -571,6 +846,9 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+server.headersTimeout = 30000;
+server.requestTimeout = 60000;
+server.keepAliveTimeout = 5000;
 if (require.main === module) {
   ensureInit().then(() => server.listen(PORT, () => console.log(`QR ordering app on http://localhost:${PORT} (db: ${mode})`)));
 }

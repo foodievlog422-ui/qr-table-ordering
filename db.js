@@ -13,8 +13,15 @@ if (process.env.DATABASE_URL) {
   const { Pool } = require('pg');
   pool = new Pool({
     connectionString: process.env.DATABASE_URL,
-    ssl: process.env.DATABASE_URL.includes('localhost') ? false : { rejectUnauthorized: false },
+    // TLS always on for hosted DB. Certificate verification can be enforced with
+    // DB_SSL_STRICT=1 once the provider CA chain is confirmed (Neon/Supabase poolers
+    // sometimes need their CA bundle); default keeps pooled connections working.
+    ssl: process.env.DATABASE_URL.includes('localhost') ? false
+      : { rejectUnauthorized: process.env.DB_SSL_STRICT === '1' },
     max: 5,
+    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 10000,
+    options: '-c statement_timeout=15000',
   });
 } else {
   mode = 'sqlite';
@@ -163,6 +170,40 @@ const DDL = [
      count INTEGER NOT NULL DEFAULT 0,
      locked_until TEXT
    )`,
+  `CREATE TABLE IF NOT EXISTS ${SCHEMA}.security_events (
+     id SERIAL PRIMARY KEY,
+     event TEXT NOT NULL,
+     actor_role TEXT NOT NULL DEFAULT '',
+     actor_id TEXT NOT NULL DEFAULT '',
+     restaurant_id INTEGER,
+     detail TEXT NOT NULL DEFAULT '',
+     ip TEXT NOT NULL DEFAULT '',
+     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+   )`,
+  `CREATE TABLE IF NOT EXISTS ${SCHEMA}.rate_limits (
+     key TEXT PRIMARY KEY,
+     window_start TEXT NOT NULL,
+     count INTEGER NOT NULL DEFAULT 0
+   )`,
+];
+
+// Additive migrations (idempotent; each is tried and ignored if already applied).
+const MIGRATIONS = [
+  `ALTER TABLE ${SCHEMA}.restaurants ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE ${SCHEMA}.restaurants ADD COLUMN mfa_secret TEXT`,
+  `ALTER TABLE ${SCHEMA}.restaurants ADD COLUMN mfa_enabled INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE ${SCHEMA}.restaurants ADD COLUMN mfa_recovery TEXT`,
+  `ALTER TABLE ${SCHEMA}.super_admins ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE ${SCHEMA}.super_admins ADD COLUMN mfa_secret TEXT`,
+  `ALTER TABLE ${SCHEMA}.super_admins ADD COLUMN mfa_enabled INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE ${SCHEMA}.super_admins ADD COLUMN mfa_recovery TEXT`,
+  `ALTER TABLE ${SCHEMA}.kitchen_users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE ${SCHEMA}.kitchen_users ADD COLUMN mfa_secret TEXT`,
+  `ALTER TABLE ${SCHEMA}.kitchen_users ADD COLUMN mfa_enabled INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE ${SCHEMA}.kitchen_users ADD COLUMN mfa_recovery TEXT`,
+  `ALTER TABLE ${SCHEMA}.orders ADD COLUMN idempotency_key TEXT`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS orders_idempotency_idx ON ${SCHEMA}.orders (restaurant_id, idempotency_key) WHERE idempotency_key IS NOT NULL`,
+  `CREATE INDEX IF NOT EXISTS security_events_created_idx ON ${SCHEMA}.security_events (id DESC)`,
 ];
 
 async function initDb() {
@@ -170,6 +211,9 @@ async function initDb() {
     await pool.query(`CREATE SCHEMA IF NOT EXISTS ${SCHEMA}`);
   }
   for (const sql of DDL) await query(sql);
+  for (const sql of MIGRATIONS) {
+    try { await query(sql); } catch { /* column/index already exists */ }
+  }
 }
 
 module.exports = { query, tx, initDb, mode, SCHEMA };
