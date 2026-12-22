@@ -1,1 +1,12 @@
-{"functions": {"api/index.js": {"includeFiles": "public/**"}}, "headers": [{"headers": [{"key": "Cache-Control", "value": "public, max-age=31536000, immutable"}], "source": "/(app\\.js|style\\.css)"}, {"headers": [{"key": "Cache-Control", "value": "public, max-age=604800, stale-while-revalidate=86400"}], "source": "/img/(.*)"}], "rewrites": [{"destination": "/api/index.js", "source": "/((?!app\\.js$|style\\.css$|img/).*)"}], "version": 2}
+{
+  "version": 2,
+  "functions": { "api/index.js": { "includeFiles": "public/**", "maxDuration": 60 } },
+  "headers": [
+    { "source": "/(core\\.js|customer\\.js|staff\\.js|style\\.css)", "headers": [{ "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }] },
+    { "source": "/sw.js", "headers": [{ "key": "Cache-Control", "value": "no-cache" }, { "key": "Service-Worker-Allowed", "value": "/" }] },
+    { "source": "/img/(.*)", "headers": [{ "key": "Cache-Control", "value": "public, max-age=604800, stale-while-revalidate=86400" }] }
+  ],
+  "rewrites": [
+    { "source": "/((?!core\\.js$|customer\\.js$|staff\\.js$|sw\\.js$|style\\.css$|img/).*)", "destination": "/api/index.js" }
+  ]
+}

@@ -211,10 +211,14 @@ const MIGRATIONS = [
   `ALTER TABLE ${SCHEMA}.super_admins ADD COLUMN singleton INTEGER NOT NULL DEFAULT 1`,
   `CREATE UNIQUE INDEX IF NOT EXISTS super_admins_singleton_idx ON ${SCHEMA}.super_admins (singleton)`,
   `ALTER TABLE ${SCHEMA}.kitchen_users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1`,
+  // Published static menu snapshot (versioned JSON served via CDN cache).
+  `ALTER TABLE ${SCHEMA}.restaurants ADD COLUMN menu_version INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE ${SCHEMA}.restaurants ADD COLUMN menu_snapshot TEXT`,
+  `ALTER TABLE ${SCHEMA}.restaurants ADD COLUMN menu_published_at TEXT`,
 ];
 
 // Bump when DDL/MIGRATIONS change so existing databases re-run the full init once.
-const SCHEMA_VERSION = '3';
+const SCHEMA_VERSION = '4';
 
 async function initDb() {
   // Fast path (every serverless cold start): one indexed lookup instead of ~33

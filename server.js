@@ -151,9 +151,9 @@ function securityHeaders(res) {
     "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'");
   if (IS_PROD) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
 }
-function sendJson(res, code, obj, cacheControl = 'no-store') {
+function sendJson(res, code, obj, cacheControl = 'no-store', extraHeaders = {}) {
   const body = JSON.stringify(obj);
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': cacheControl });
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': cacheControl, ...extraHeaders });
   res.end(body);
 }
 const MAX_BODY = 1_200_000; // photo data-URLs are the largest legit payload
@@ -288,6 +288,63 @@ async function ordersWithItems(restaurantId, activeOnly, limit = 100, offset = 0
   return orders.map((o) => ({ ...o, items: items.filter((i) => i.order_id === o.id) }));
 }
 
+/* ---- published static menu snapshot ----
+   Vercel free tier has no writable CDN bucket to upload files to, so the
+   equivalent: every owner menu change publishes a versioned JSON snapshot
+   (stored once in DB); it is served at an immutable versioned URL with
+   year-long CDN cache headers, so browsing is served from Vercel's edge /
+   the service worker without touching the function or DB. A tiny pointer
+   endpoint (table label, open state, current version) is CDN-cached for
+   15s + stale-while-revalidate. */
+const BUNDLED_WEBP = new Set(['paneer-tikka','butter-chicken','biryani','dosa','dal','noodles','naan','coffee','lassi','gulab-jamun']);
+function snapshotPhoto(item) {
+  const p = String(item.photo_url || '');
+  if (p.startsWith('data:image/')) {
+    // Keep big data-URLs out of the menu JSON: serve via immutable CDN-cached
+    // photo URL (hash changes when the photo changes).
+    return `/api/menu-photo/${item.id}/${sha256(p).slice(0, 16)}`;
+  }
+  const m = p.match(/^\/img\/([a-z0-9-]+)\.svg$/i);
+  if (m && BUNDLED_WEBP.has(m[1])) return `/img/${m[1]}.webp`;
+  return p;
+}
+async function publishMenu(rid, q = query) {
+  const r = (await q(`SELECT id,slug,name,status,paid_until,menu_version FROM ${S}restaurants WHERE id=$1`, [rid]))[0];
+  if (!r) return null;
+  const items = await q(
+    `SELECT id,name,price,photo_url,stock,category,veg FROM ${S}menu_items WHERE restaurant_id=$1 AND is_active=1 ORDER BY category,name`, [rid]);
+  const version = Number(r.menu_version || 0) + 1;
+  const snap = {
+    version,
+    restaurant: { name: r.name, slug: r.slug },
+    open: effectiveActive(r),
+    items: items.map((i) => ({
+      id: i.id, name: i.name, price: Number(i.price), photo_url: snapshotPhoto(i),
+      // Exact stock changes with every order; snapshot carries availability
+      // (capped count). Order placement always re-validates real stock.
+      stock: Number(i.stock) > 0 ? Math.min(Number(i.stock), 20) : 0,
+      category: i.category, veg: Number(i.veg),
+    })),
+  };
+  await q(`UPDATE ${S}restaurants SET menu_version=$1, menu_snapshot=$2, menu_published_at=$3 WHERE id=$4`,
+    [version, JSON.stringify(snap), new Date().toISOString(), rid]);
+  return snap;
+}
+async function orderStatusPayload(o) {
+  const items = await query(`SELECT name,price,qty FROM ${S}order_items WHERE order_id=$1`, [o.id]);
+  return { id: o.id, status: o.status, total: o.total, tableLabel: o.table_label, rejectReason: o.reject_reason, restaurant: o.restaurant_name, items, createdAt: o.created_at };
+}
+function sseInit(res) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.write('retry: 1000\n\n');
+}
+const SSE_MAX_MS = 45000; // Vercel function limit safety: close, EventSource reconnects
+
 // Validate an uploaded photo data-URL by magic bytes (declared MIME must match content).
 // SVG/HTML/script payloads are rejected outright. Returns error string or null.
 function photoProblem(photoUrl) {
@@ -341,12 +398,14 @@ async function seedDemo() {
     return;
   }
   if (IS_PROD && process.env.SEED_DEMO !== '1') return; // never seed default demo passwords in production
+  let seededId = null;
   await tx(async (q) => {
     const r = await q(
       `INSERT INTO ${S}restaurants (slug,name,owner_name,mobile,password_hash,monthly_price,status,paid_until,is_demo)
        VALUES ($1,$2,$3,$4,$5,$6,'active',$7,1) RETURNING id`,
       ['spice-route-demo', 'Spice Route (Demo)', 'Demo Owner', '9000000001', hashPassword('demo123'), 499, addMonths(todayIST(), 12)]);
     const rid = r[0].id;
+    seededId = rid;
     await q(`INSERT INTO ${S}kitchen_users (restaurant_id,username,password_hash) VALUES ($1,$2,$3)`,
       [rid, 'demokitchen', hashPassword('kitchen123')]);
     for (const [name, price, cat, veg, photo] of DEMO_ITEMS) {
@@ -358,6 +417,7 @@ async function seedDemo() {
         [rid, 'Table ' + i, await uniqueTableCode(q)]);
     }
   });
+  if (seededId) await publishMenu(seededId);
 }
 
 let initPromise = null;
@@ -398,35 +458,70 @@ async function api(req, res, url) {
   }
   let m = p.match(/^\/api\/menu\/([^/]+)\/([^/]+)$/);
   if (m && method === 'GET') {
-    // Rate-limit check and restaurant lookup in parallel, then table + items in
-    // parallel (was 5 sequential DB round trips before the menu could render).
-    const [rlOk, rRows] = await Promise.all([
-      rateLimit('menu:' + clientIp(req), 300, 300),
-      query(`SELECT * FROM ${S}restaurants WHERE slug=$1`, [decodeURIComponent(m[1])]),
-    ]);
-    if (!rlOk) return sendJson(res, 429, { error: 'Too many requests. Thoda ruk kar try karo.' });
-    const r = rRows[0];
-    if (!r) return sendJson(res, 404, { error: 'Restaurant not found' });
-    const [tRows, items] = await Promise.all([
-      query(`SELECT * FROM ${S}dining_tables WHERE restaurant_id=$1 AND code=$2`, [r.id, decodeURIComponent(m[2])]),
-      query(`SELECT id,name,price,photo_url,stock,category,veg FROM ${S}menu_items WHERE restaurant_id=$1 AND is_active=1 ORDER BY category,name`, [r.id]),
-    ]);
-    const t = tRows[0];
-    if (!t) {
-      // QR-code guessing / enumeration brake
+    // Tiny pointer: table label + open state + current menu version.
+    // CDN-cached (s-maxage + SWR) so steady-state browsing never reaches
+    // the function/DB. One joined query on a cache miss. No rate-limit
+    // write on the browse path anymore.
+    const slug = decodeURIComponent(m[1]), code = decodeURIComponent(m[2]);
+    const rows = await query(
+      `SELECT r.id, r.slug, r.name, r.status, r.paid_until, r.menu_version, r.menu_snapshot,
+              t.id AS table_id, t.label AS table_label
+       FROM ${S}restaurants r
+       LEFT JOIN ${S}dining_tables t ON t.restaurant_id = r.id AND t.code = $2
+       WHERE r.slug = $1`, [slug, code]);
+    const r = rows[0];
+    if (!r) return sendJson(res, 404, { error: 'Restaurant not found' }, 'public, s-maxage=30, stale-while-revalidate=300');
+    if (!r.table_id) {
+      // QR-code guessing / enumeration brake (only on invalid codes)
       if (!(await rateLimit('qr-fail:' + clientIp(req), 30, 600))) await logEvent(req, 'qr_enumeration_suspected', null, 'slug=' + r.slug, r.id);
-      return sendJson(res, 404, { error: 'Table not found. Please scan the QR code on your table again.' });
+      return sendJson(res, 404, { error: 'Table not found. Please scan the QR code on your table again.' }, 'public, s-maxage=30, stale-while-revalidate=300');
     }
-    // Short private cache: repeat scans/back-navigation render instantly; stock
-    // and open/paused state refresh within seconds, and order placement always
-    // re-validates price/stock server-side.
+    let version = Number(r.menu_version || 0);
+    if (!r.menu_snapshot) { const snap = await publishMenu(r.id); version = snap ? snap.version : version; }
+    const etag = `"menu-ptr-${r.slug}-${code}-${version}-${r.table_label}-${effectiveActive(r) ? 1 : 0}"`;
+    const cache = 'public, s-maxage=15, stale-while-revalidate=86400';
+    if (req.headers['if-none-match'] === etag) { res.writeHead(304, { 'Cache-Control': cache, ETag: etag }); return res.end(); }
     return sendJson(res, 200, {
-      restaurant: { name: r.name, slug: r.slug }, table: { label: t.label, code: t.code },
-      open: effectiveActive(r), items,
-    }, 'private, max-age=10, stale-while-revalidate=30');
+      restaurant: { name: r.name, slug: r.slug },
+      table: { label: r.table_label, code },
+      open: effectiveActive(r),
+      menuVersion: version,
+      menuUrl: `/api/menu-json/${encodeURIComponent(r.slug)}/${version}.json`,
+    }, cache, { ETag: etag });
+  }
+  m = p.match(/^\/api\/menu-json\/([^/]+)\/(\d+)\.json$/);
+  if (m && method === 'GET') {
+    // The published versioned menu JSON. Immutable URL + year-long CDN cache:
+    // after the first fetch per version, browsing is pure CDN/SW cache.
+    const slug = decodeURIComponent(m[1]), version = Number(m[2]);
+    const r = (await query(`SELECT id,menu_version,menu_snapshot FROM ${S}restaurants WHERE slug=$1`, [slug]))[0];
+    if (!r) return sendJson(res, 404, { error: 'Restaurant not found' }, 'public, s-maxage=30');
+    let snap = r.menu_snapshot, current = Number(r.menu_version || 0);
+    if (!snap) { const published = await publishMenu(r.id); snap = published ? JSON.stringify(published) : null; current = published ? published.version : current; }
+    if (version !== current) {
+      // Old version not in CDN cache: tell client to re-read the pointer.
+      return sendJson(res, 409, { error: 'Menu updated', currentVersion: current });
+    }
+    const etag = `"menu-${slug}-${version}"`;
+    const cache = 'public, max-age=31536000, s-maxage=31536000, immutable';
+    if (req.headers['if-none-match'] === etag) { res.writeHead(304, { 'Cache-Control': cache, ETag: etag }); return res.end(); }
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': cache, ETag: etag });
+    return res.end(snap);
+  }
+  m = p.match(/^\/api\/menu-photo\/(\d+)\/([a-f0-9]{16})$/);
+  if (m && method === 'GET') {
+    // Owner-uploaded photo (stored as data-URL) served as a real image at an
+    // immutable hash URL, so the CDN/SW cache it and menu JSON stays small.
+    const row = (await query(`SELECT photo_url FROM ${S}menu_items WHERE id=$1`, [m[1]]))[0];
+    const purl = row ? String(row.photo_url || '') : '';
+    const dm = purl.match(/^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=]+)$/);
+    if (!dm || sha256(purl).slice(0, 16) !== m[2]) return sendJson(res, 404, { error: 'Photo not found' }, 'public, s-maxage=60');
+    const buf = Buffer.from(dm[2], 'base64');
+    res.writeHead(200, { 'Content-Type': dm[1], 'Cache-Control': 'public, max-age=31536000, s-maxage=31536000, immutable', 'Content-Length': buf.length });
+    return res.end(buf);
   }
   if (p === '/api/order' && method === 'POST') {
-    const { slug, code, items, note, deviceId } = body;
+    const { slug, code, items, note, deviceId, expectedPrices, confirmChanges } = body;
     const idemKey = /^[A-Za-z0-9_-]{8,80}$/.test(String(body.idempotencyKey || '')) ? String(body.idempotencyKey) : null;
     if (!Array.isArray(items) || !items.length || items.length > 20) return sendJson(res, 400, { error: 'Cart is empty or too large (max 20 different items)' });
     if (typeof slug !== 'string' || typeof code !== 'string' || slug.length > 60 || code.length > 40) return sendJson(res, 400, { error: 'Invalid table link' });
@@ -463,16 +558,42 @@ async function api(req, res, url) {
           if (totalQty > 50) throw { code: 400, msg: 'Cart quantity too large' };
           merged.set(itemId, qtyRaw);
         }
+        // Validate EVERYTHING against the DB first (never client prices).
+        // If price/availability changed since the customer saw the menu,
+        // stop and ask them to confirm the new reality before any stock
+        // is touched or order saved.
+        const fetched = [];
+        const changes = [];
         for (const [mergedId, mergedQty] of merged) {
-          const it = { itemId: mergedId };
-          const qty = mergedQty;
           const rows = mode === 'postgres'
-            ? await q(`SELECT * FROM ${S}menu_items WHERE id=$1 AND restaurant_id=$2 AND is_active=1 FOR UPDATE`, [it.itemId, r.id])
-            : await q(`SELECT * FROM ${S}menu_items WHERE id=$1 AND restaurant_id=$2 AND is_active=1`, [it.itemId, r.id]);
+            ? await q(`SELECT * FROM ${S}menu_items WHERE id=$1 AND restaurant_id=$2 AND is_active=1 FOR UPDATE`, [mergedId, r.id])
+            : await q(`SELECT * FROM ${S}menu_items WHERE id=$1 AND restaurant_id=$2 AND is_active=1`, [mergedId, r.id]);
           const item = rows[0];
-          if (!item) throw { code: 400, msg: 'One item is no longer available' };
-          if (Number(item.stock) < qty) throw { code: 409, msg: `${item.name} is sold out` };
+          if (!item) { changes.push({ type: 'unavailable', itemId: mergedId }); continue; }
+          const expected = expectedPrices && typeof expectedPrices === 'object' ? Number(expectedPrices[mergedId]) : NaN;
+          if (Number.isFinite(expected) && expected !== Number(item.price)) {
+            changes.push({ type: 'price', itemId: item.id, name: item.name, oldPrice: expected, newPrice: Number(item.price) });
+          }
+          if (Number(item.stock) < mergedQty) {
+            changes.push({ type: 'insufficient', itemId: item.id, name: item.name, available: Math.max(0, Number(item.stock)), requested: mergedQty });
+          }
+          fetched.push({ item, qty: mergedQty });
+        }
+        if (changes.length) {
+          const blocking = changes.some((c) => c.type !== 'price');
+          if (!confirmChanges || blocking) {
+            throw {
+              code: 409, needsConfirm: true, changes,
+              msg: blocking
+                ? 'Some items are no longer available in that quantity. Please update your cart.'
+                : 'Prices changed since you opened the menu. Please confirm the new total.',
+            };
+          }
+        }
+        let soldOutCrossing = false;
+        for (const { item, qty } of fetched) {
           await q(`UPDATE ${S}menu_items SET stock=stock-$1 WHERE id=$2`, [qty, item.id]);
+          if (Number(item.stock) - qty <= 0) soldOutCrossing = true;
           total += Number(item.price) * qty; // server calculates totals
           lines.push({ itemId: item.id, name: item.name, price: Number(item.price), qty });
         }
@@ -484,11 +605,14 @@ async function api(req, res, url) {
           await q(`INSERT INTO ${S}order_items (order_id,item_id,name,price,qty) VALUES ($1,$2,$3,$4,$5)`,
             [o[0].id, l.itemId, l.name, l.price, l.qty]);
         }
+        // Availability flipped to sold-out: republish menu snapshot in the
+        // same transaction so browsing customers see it.
+        if (soldOutCrossing) await publishMenu(r.id, q);
         return { orderId: o[0].id, total, tableLabel: t.label, statusToken: orderStatusToken(o[0].id) };
       });
       return sendJson(res, 200, result);
     } catch (e) {
-      if (e && e.msg) return sendJson(res, e.code || 400, { error: e.msg });
+      if (e && e.msg) return sendJson(res, e.code || 400, { error: e.msg, ...(e.needsConfirm ? { needsConfirm: true, changes: e.changes } : {}) });
       console.error(e); return sendJson(res, 500, { error: 'Could not place order. Please try again.' });
     }
   }
@@ -502,8 +626,46 @@ async function api(req, res, url) {
     if (!staffOk && !safeEqual(tok, orderStatusToken(o.id))) {
       return sendJson(res, 403, { error: 'This order link is private. Please open it from the phone that placed the order.' });
     }
-    const items = await query(`SELECT name,price,qty FROM ${S}order_items WHERE order_id=$1`, [o.id]);
-    return sendJson(res, 200, { id: o.id, status: o.status, total: o.total, tableLabel: o.table_label, rejectReason: o.reject_reason, restaurant: o.restaurant_name, items, createdAt: o.created_at });
+    return sendJson(res, 200, await orderStatusPayload(o));
+  }
+  m = p.match(/^\/api\/order-events\/(\d+)$/);
+  if (m && method === 'GET') {
+    // Realtime push for customer order status (SSE, no polling). Server
+    // checks the DB row; client only receives events. Connection closes
+    // after SSE_MAX_MS or on terminal status; EventSource reconnects.
+    const o = (await query(`SELECT o.*, r.name AS restaurant_name FROM ${S}orders o JOIN ${S}restaurants r ON r.id=o.restaurant_id WHERE o.id=$1`, [m[1]]))[0];
+    if (!o) return sendJson(res, 404, { error: 'Order not found' });
+    const tok = url.searchParams.get('t') || '';
+    const staffOk = auth && (auth.role === 'superadmin' || auth.restaurantId === o.restaurant_id);
+    if (!staffOk && !safeEqual(tok, orderStatusToken(o.id))) {
+      return sendJson(res, 403, { error: 'This order link is private. Please open it from the phone that placed the order.' });
+    }
+    sseInit(res);
+    let lastSig = '';
+    let closed = false;
+    const push = async (row) => {
+      const sig = row.status + '|' + row.updated_at + '|' + (row.reject_reason || '');
+      if (sig === lastSig) return;
+      lastSig = sig;
+      res.write(`id: ${sig}\nevent: status\ndata: ${JSON.stringify(await orderStatusPayload(row))}\n\n`);
+      if (['Served', 'Rejected'].includes(row.status)) cleanup();
+    };
+    const timer = setInterval(async () => {
+      try {
+        const row = (await query(`SELECT o.*, r.name AS restaurant_name FROM ${S}orders o JOIN ${S}restaurants r ON r.id=o.restaurant_id WHERE o.id=$1`, [m[1]]))[0];
+        if (row && !closed) await push(row);
+      } catch {}
+    }, 2000);
+    const beat = setInterval(() => { if (!closed) res.write(': ping\n\n'); }, 15000);
+    const cap = setTimeout(() => cleanup(), SSE_MAX_MS);
+    function cleanup() {
+      if (closed) return; closed = true;
+      clearInterval(timer); clearInterval(beat); clearTimeout(cap);
+      try { res.end(); } catch {}
+    }
+    req.on('close', cleanup);
+    await push(o);
+    return;
   }
 
   /* ---- owner register / login ---- */
@@ -530,6 +692,7 @@ async function api(req, res, url) {
     for (let i = 1; i <= 4; i++) {
       await query(`INSERT INTO ${S}dining_tables (restaurant_id,label,code) VALUES ($1,$2,$3)`, [r[0].id, 'Table ' + i, await uniqueTableCode(query)]);
     }
+    await publishMenu(r[0].id);
     await logEvent(req, 'restaurant_registered', { role: 'owner' }, 'slug=' + slug, r[0].id);
     setSession(res, { role: 'owner', restaurantId: r[0].id, tv: 0 });
     return sendJson(res, 200, { ok: true, slug, note: 'Account created. Your restaurant stays inactive until the system owner activates your subscription.' });
@@ -648,11 +811,13 @@ async function api(req, res, url) {
         await query(`INSERT INTO ${S}menu_items (restaurant_id,name,price,photo_url,stock,category,veg) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
           [rid, name, parseInt(price), photoUrl || '', Math.max(0, Math.min(100000, parseInt(stock) || 0)), category || 'Main Course', veg ? 1 : 0]);
       }
-      return sendJson(res, 200, { ok: true });
+      const snap = await publishMenu(rid); // publish new versioned menu JSON
+      return sendJson(res, 200, { ok: true, menuVersion: snap ? snap.version : null });
     }
     if (p === '/api/owner/menu/delete' && method === 'POST') {
       await query(`DELETE FROM ${S}menu_items WHERE id=$1 AND restaurant_id=$2`, [body.id, rid]);
-      return sendJson(res, 200, { ok: true });
+      const snap = await publishMenu(rid);
+      return sendJson(res, 200, { ok: true, menuVersion: snap ? snap.version : null });
     }
     if (p === '/api/owner/tables' && method === 'GET') {
       const r = (await query(`SELECT slug FROM ${S}restaurants WHERE id=$1`, [rid]))[0];
@@ -735,6 +900,34 @@ async function api(req, res, url) {
     if (p === '/api/kitchen/orders' && method === 'GET') {
       return sendJson(res, 200, { orders: await ordersWithItems(rid, true) });
     }
+    if (p === '/api/kitchen/events' && method === 'GET') {
+      // Realtime push for kitchen/owner order board (SSE, no polling).
+      const all = url.searchParams.get('all') === '1' && auth.role === 'owner';
+      sseInit(res);
+      let lastSig = '';
+      let closed = false;
+      const check = async (force = false) => {
+        const sigRows = await query(
+          `SELECT COUNT(*) AS c, COALESCE(MAX(id),0) AS mx, COALESCE(MAX(updated_at),'') AS mu
+           FROM ${S}orders WHERE restaurant_id=$1 ${all ? '' : "AND status NOT IN ('Served','Rejected')"}`, [rid]);
+        const sig = `${sigRows[0].c}|${sigRows[0].mx}|${sigRows[0].mu}`;
+        if (!force && sig === lastSig) return;
+        lastSig = sig;
+        const orders = await ordersWithItems(rid, !all);
+        if (!closed) res.write(`id: ${sig}\nevent: orders\ndata: ${JSON.stringify({ orders })}\n\n`);
+      };
+      const timer = setInterval(() => { check().catch(() => {}); }, 2000);
+      const beat = setInterval(() => { if (!closed) res.write(': ping\n\n'); }, 15000);
+      const cap = setTimeout(() => cleanup(), SSE_MAX_MS);
+      function cleanup() {
+        if (closed) return; closed = true;
+        clearInterval(timer); clearInterval(beat); clearTimeout(cap);
+        try { res.end(); } catch {}
+      }
+      req.on('close', cleanup);
+      await check(true);
+      return;
+    }
     if (p === '/api/kitchen/order-status' && method === 'POST') {
       const { orderId, status, reason } = body;
       const allowed = ['Confirmed', 'Preparing', 'Ready', 'Served', 'Rejected'];
@@ -747,14 +940,21 @@ async function api(req, res, url) {
           if (!(transitions[o.status] || []).includes(status)) throw { code: 409, msg: `Order is already ${o.status}` };
           if (status === 'Rejected' && o.status !== 'Rejected') {
             const items = await q(`SELECT * FROM ${S}order_items WHERE order_id=$1`, [orderId]);
+            let backInStock = false;
             for (const i of items) {
-              if (i.item_id) await q(`UPDATE ${S}menu_items SET stock=stock+$1 WHERE id=$2`, [i.qty, i.item_id]);
+              if (!i.item_id) continue;
+              const cur = (await q(`SELECT stock FROM ${S}menu_items WHERE id=$1`, [i.item_id]))[0];
+              if (cur && Number(cur.stock) <= 0) backInStock = true;
+              await q(`UPDATE ${S}menu_items SET stock=stock+$1 WHERE id=$2`, [i.qty, i.item_id]);
             }
+            if (backInStock) await publishMenu(rid, q);
           }
           await q(`UPDATE ${S}orders SET status=$1, reject_reason=$2, updated_at=$3 WHERE id=$4`,
             [status, status === 'Rejected' ? String(reason || 'Not available').slice(0, 200) : o.reject_reason, new Date().toISOString(), orderId]);
         });
-        return sendJson(res, 200, { ok: true });
+        // Return fresh board so the acting client needs no extra fetch;
+        // other kitchen screens get it via SSE push.
+        return sendJson(res, 200, { ok: true, orders: await ordersWithItems(rid, true) });
       } catch (e) {
         if (e && e.msg) return sendJson(res, e.code || 400, { error: e.msg });
         console.error(e); return sendJson(res, 500, { error: 'Failed' });
@@ -835,6 +1035,7 @@ async function api(req, res, url) {
          paidUntil !== undefined ? (paidUntil || null) : r.paid_until,
          status ? (status === 'active' ? 'active' : 'inactive') : r.status, id]);
       await logEvent(req, 'subscription_updated', auth, `restaurant=${r.slug} price=${monthlyPrice ?? r.monthly_price} status=${status || r.status}`, r.id);
+      await publishMenu(r.id);
       return sendJson(res, 200, { ok: true });
     }
     if (p === '/api/superadmin/restaurant/mark-paid' && method === 'POST') {
@@ -849,6 +1050,7 @@ async function api(req, res, url) {
         await q(`UPDATE ${S}restaurants SET status='active', paid_until=$1 WHERE id=$2`, [until, r.id]);
       });
       await logEvent(req, 'subscription_mark_paid', auth, `restaurant=${r.slug} amount=${amount} months=${months}`, r.id);
+      await publishMenu(body.id);
       return sendJson(res, 200, { ok: true, amount, paidUntil: until });
     }
     if (p === '/api/superadmin/restaurant/detail' && method === 'GET') {
@@ -879,7 +1081,7 @@ async function api(req, res, url) {
 }
 
 /* ---------------- static + routing ---------------- */
-const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.ico': 'image/x-icon' };
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.ico': 'image/x-icon', '.json': 'application/json' };
 const server = http.createServer(async (req, res) => {
   try {
     securityHeaders(res);
@@ -906,12 +1108,13 @@ const server = http.createServer(async (req, res) => {
     // index.html always revalidates (it points at versioned assets); app.js /
     // style.css are versioned via ?v= in index.html so they can cache hard;
     // dish images cache for a week. Bump ?v= in index.html on every release.
-    const cache = ext === '.html' ? 'no-cache'
+    const cache = ext === '.html' || pathname === '/sw.js' ? 'no-cache'
       : (ext === '.js' || ext === '.css') ? 'public, max-age=31536000, immutable'
       : 'public, max-age=604800, stale-while-revalidate=86400';
     res.writeHead(200, {
       'Content-Type': MIME[ext] || 'application/octet-stream',
       'Cache-Control': cache,
+      ...(pathname === '/sw.js' ? { 'Service-Worker-Allowed': '/' } : {}),
     });
     fs.createReadStream(file).pipe(res);
   } catch (e) {

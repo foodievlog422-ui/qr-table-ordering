@@ -1,325 +1,3 @@
-const app = document.getElementById('app');
-const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const rs = (n) => '₹' + Number(n || 0).toLocaleString('en-IN');
-const fmtTime = (t) => { try { return new Date(t).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }); } catch { return t; } };
-let pollTimer = null;
-let ownerMe = null; // logged-in owner info for the Profile tab
-let ownerGo = null; // switch owner bottom-nav tab (set by ownerPage)
-function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
-function toast(msg) {
-  const el = document.getElementById('toast');
-  el.textContent = msg; el.classList.remove('hidden');
-  setTimeout(() => el.classList.add('hidden'), 2600);
-}
-const inFlightGets = new Map();
-async function api(path, body, timeoutMs = 15000) {
-  if (!body && inFlightGets.has(path)) return inFlightGets.get(path); // dedupe identical GETs
-  const run = (async () => {
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), timeoutMs);
-    try {
-      const r = await fetch(path, body
-        ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: ctl.signal }
-        : { signal: ctl.signal });
-      const data = await r.json().catch(() => ({}));
-      if (!r.ok) { const e = new Error(data.error || 'Something went wrong'); e.data = data; throw e; }
-      return data;
-    } catch (e) {
-      if (e.name === 'AbortError') throw new Error('Network slow hai. Dobara try karo.');
-      throw e;
-    } finally { clearTimeout(timer); }
-  })();
-  if (!body) { inFlightGets.set(path, run); run.finally(() => inFlightGets.delete(path)).catch(() => {}); }
-  return run;
-}
-// Button busy state: immediate feedback, disable only this button, always restore.
-async function withBusy(btn, fn) {
-  if (!btn || btn.disabled) return;
-  const old = btn.textContent;
-  btn.disabled = true; btn.classList.add('busy'); btn.textContent = 'Please wait…';
-  try { return await fn(); }
-  finally { btn.disabled = false; btn.classList.remove('busy'); btn.textContent = old; }
-}
-// Polling helper: no overlap, pause when tab hidden, skip while user is typing/modal open.
-function startPoll(fn, ms) {
-  let running = false;
-  const tick = async () => {
-    if (running || document.hidden) return;
-    const ae = document.activeElement;
-    if (ae && /INPUT|TEXTAREA|SELECT/.test(ae.tagName)) return;
-    if (document.querySelector('.sheet')) return;
-    running = true;
-    try { await fn(); } catch {} finally { running = false; }
-  };
-  pollTimer = setInterval(tick, ms);
-  return tick;
-}
-window.addEventListener('offline', () => document.getElementById('offline').classList.remove('hidden'));
-window.addEventListener('online', () => { document.getElementById('offline').classList.add('hidden'); route(); });
-
-const brand = '<div class="brand">table<span>flow</span></div>';
-function topbar(title, sub, right = '') {
-  return `<div class="topbar"><div class="wrap"><div>${brand}<h1 style="margin-top:8px">${esc(title)}</h1>${sub ? `<div class="sub">${esc(sub)}</div>` : ''}</div><div>${right}</div></div></div>`;
-}
-function statusBadge(s) {
-  const cls = s === 'Served' || s === 'Ready' ? 'green' : s === 'Rejected' ? 'red' : s === 'Placed' ? 'amber' : s === 'Preparing' ? 'blue' : '';
-  const label = s === 'Placed' ? 'New' : s;
-  return `<span class="badge ${cls}">${esc(label)}</span>`;
-}
-function orderCard(o, actions = '') {
-  return `<div class="order-card ${o.status === 'Placed' ? 'new' : ''}">
-    <div class="spread"><span class="oid">Order #${o.id}</span>${statusBadge(o.status)}</div>
-    <div class="big-table">${esc(o.table_label)}</div>
-    <div class="time">${fmtTime(o.created_at)} · Total ${rs(o.total)}</div>
-    <hr>
-    ${(o.items || []).map((i) => `<div class="item-line"><span>${esc(i.name)}</span><b>× ${i.qty} · ${rs(i.price * i.qty)}</b></div>`).join('')}
-    ${o.note ? `<div class="note">Note: ${esc(o.note)}</div>` : ''}
-    ${o.reject_reason ? `<div class="note">Reason: ${esc(o.reject_reason)}</div>` : ''}
-    ${actions}</div>`;
-}
-/* Portal shell with sidebar (owner / kitchen / super admin) */
-function shell({ restLabel, nav, profileName, profileSub, crumb, title, sub, right = '', body }) {
-  return `<div class="shell fade">
-    <aside class="sidebar">${brand}<div class="rest">${esc(restLabel)}</div>
-      <nav>${nav}</nav>
-      <div class="profile"><div class="avatar">👤</div><div><b>${esc(profileName)}</b><small>${esc(profileSub)}</small></div></div>
-    </aside>
-    <main class="main">
-      <div class="mobilebrand">${brand}<span>${right}</span></div>
-      <div class="crumb">tableflow / <b>${esc(crumb)}</b></div>
-      <div class="top"><div><h1>${esc(title)}</h1><p>${esc(sub)}</p></div><div class="row">${right}</div></div>
-      ${body}
-    </main>
-  </div>`;
-}
-function authShell(title, sub, inner) {
-  return `<div class="topbar"><div class="wrap">${brand}</div></div>
-  <div class="auth-wrap fade"><div class="auth-card">
-    <div class="kicker">${esc(sub)}</div>
-    <h2 style="font-size:22px;font-weight:850;margin:6px 0 14px">${esc(title)}</h2>
-    ${inner}
-  </div></div>`;
-}
-
-/* ---------------- HOME ---------------- */
-async function homePage() {
-  // Render the shell instantly; the demo box fills in when its API returns
-  // instead of blocking the whole page on it.
-  app.innerHTML = `
-  <div class="topbar"><div class="wrap">${brand}<div class="row"><a class="btn secondary small" href="/owner">Owner login</a><a class="btn secondary small" href="/kitchen">Kitchen login</a></div></div></div>
-  <div class="hero-band fade"><div class="wrap">
-    <div class="kicker">QR table ordering</div>
-    <h1>Your table. Your favourites. <span>Ordered in seconds.</span></h1>
-    <p>Har table par QR code lagao. Customer scan karke khud order karega — koi app download nahi, koi login nahi. Order seedha kitchen me jayega, table number ke saath.</p>
-    <div class="row"><a class="btn" href="/join">Add your restaurant</a><a class="btn secondary" href="/owner">Owner login</a></div>
-  </div></div>
-  <div class="wrap fade"><div id="demoBox"></div></div>`;
-  try {
-    const demo = await api('/api/demo-info');
-    const box = document.getElementById('demoBox');
-    if (box && demo) box.innerHTML = `<div class="panel"><div class="panelhead"><h2>Try the demo — ${esc(demo.name)}</h2><span class="live-pill">● DEMO LIVE</span></div>
-      <p class="muted" style="margin-bottom:12px">Customer bankar order karo, phir kitchen login karke order confirm karo.</p>
-      <div class="row">${demo.tables.map((t) => `<a class="btn secondary small" href="/t/${encodeURIComponent(demo.slug)}/${encodeURIComponent(t.code)}">${esc(t.label)} menu</a>`).join('')}</div>
-      <p style="margin-top:14px" class="muted">Customer demo hai — table menu kholkar order try karo. Owner/kitchen demo login production me band hai.</p>
-    </div>`;
-  } catch {}
-}
-
-/* ---------------- CUSTOMER ---------------- */
-async function customerPage(slug, code) {
-  // Instant paint: render the last seen menu for this table from session cache
-  // immediately, then refresh in the background (stale-while-revalidate).
-  // First-ever scan shows a skeleton shell instead of a blank spinner page.
-  const menuCacheKey = `qr_menu_${slug}_${code}`;
-  let cached = null;
-  try { cached = JSON.parse(sessionStorage.getItem(menuCacheKey) || 'null'); } catch {}
-  let data = cached && Date.now() - cached.at < 5 * 60 * 1000 ? cached.data : null;
-  const freshP = api(`/api/menu/${encodeURIComponent(slug)}/${encodeURIComponent(code)}`)
-    .then((d) => { try { sessionStorage.setItem(menuCacheKey, JSON.stringify({ at: Date.now(), data: d })); } catch {} return d; });
-  if (!data) {
-    app.innerHTML = `<div class="cust fade"><div class="cust-head">
-      <div class="kicker">Welcome to</div><div class="name">Menu load ho raha hai…</div></div>
-      <main>${'<div class="skel"></div>'.repeat(4)}
-      <p class="muted" style="text-align:center">Powered by <strong>tableflow</strong></p></main></div>`;
-    try { data = await freshP; }
-    catch (e) { app.innerHTML = topbar('Tableflow', '') + `<div class="wrap"><div class="error">${esc(e.message)}</div></div>`; return; }
-  }
-  const cart = new Map();
-  const deviceId = localStorage.getItem('qr_device') || (() => { const id = Math.random().toString(36).slice(2); localStorage.setItem('qr_device', id); return id; })();
-  const lastOrderKey = `qr_last_order_${slug}_${code}`;
-  let cats = [...new Set(data.items.map((i) => i.category))];
-  const catEmoji = (c) => /burger/i.test(c) ? '🍔' : /pizza/i.test(c) ? '🍕' : /biryani|rice/i.test(c) ? '🍛' : /south|dosa/i.test(c) ? '🥞' : /chinese|noodle/i.test(c) ? '🍜' : /beverage|drink|coffee/i.test(c) ? '🥤' : /dessert|sweet/i.test(c) ? '🍰' : /bread|naan/i.test(c) ? '🫓' : /starter/i.test(c) ? '🍢' : '🍽️';
-  let activeCat = 'All', vegOnly = false, searchQ = '';
-  function cartCount() { let n = 0, total = 0; for (const [id, qty] of cart) { const it = data.items.find((i) => i.id === id); if (!it) continue; n += qty; total += it.price * qty; } return { n, total }; }
-  function dishHtml(i) {
-    const qty = cart.get(i.id) || 0;
-    const soldOut = Number(i.stock) <= 0;
-    return `<div class="dish">
-      <div class="info">
-        <div><span class="veg-dot ${Number(i.veg) ? '' : 'nonveg'}"></span><span class="muted" style="font-size:11px;font-weight:700">${esc(i.category)}</span></div>
-        <h3>${esc(i.name)}</h3>
-        <div class="desc">${soldOut ? '<span class="soldout">Sold out</span>' : 'Freshly prepared, just for you.'}</div>
-        <div class="price">${rs(i.price)}</div>
-      </div>
-      <div class="photo">
-        ${i.photo_url ? `<img class="pic" loading="lazy" src="${esc(i.photo_url)}" alt="${esc(i.name)}">` : '<div class="pic" style="width:116px;height:100px;border-radius:12px;background:#f4eee9;display:grid;place-items:center;font-size:34px">🍽️</div>'}
-        ${!soldOut && data.open ? (qty === 0
-          ? `<button class="add-btn" data-inc="${i.id}">ADD +</button>`
-          : `<div class="qty-ctl"><button data-dec="${i.id}">−</button><strong id="qty-${i.id}">${qty}</strong><button data-inc="${i.id}">+</button></div>`) : ''}
-      </div>
-    </div>`;
-  }
-  function render() {
-    const { n, total } = cartCount();
-    const visible = data.items.filter((i) =>
-      (activeCat === 'All' || i.category === activeCat) &&
-      (!vegOnly || Number(i.veg)) &&
-      (!searchQ || i.name.toLowerCase().includes(searchQ)));
-    const groups = activeCat === 'All' ? cats : [activeCat];
-    app.innerHTML = `<div class="cust fade">
-      <div class="cust-head">
-        <div class="spread"><div><div class="kicker">Welcome to</div><div class="name">${esc(data.restaurant.name)}</div></div>
-        <span class="table-pill">▦ ${esc(data.table.label)}</span></div>
-        <div class="search">⌕<input id="search" placeholder="What are you craving?" value="${esc(searchQ)}"></div>
-      </div>
-      <main>
-        ${!data.open ? `<div class="error">Sorry, online ordering is paused for this restaurant right now. Please ask our staff.</div>` : ''}
-        <div class="hero"><div><small>GOOD FOOD, GOOD MOOD</small><h2>Your table. Your favourites.</h2><p>Freshly prepared, just for you.</p></div><span class="hero-emoji">🍔</span></div>
-        <div id="lastOrder"></div>
-        <div class="heading">What are you craving?</div>
-        <div class="cats">
-          <button class="cat ${activeCat === 'All' ? 'active' : ''}" data-cat="All"><i>🍽️</i>All</button>
-          ${cats.map((c) => `<button class="cat ${activeCat === c ? 'active' : ''}" data-cat="${esc(c)}"><i>${catEmoji(c)}</i>${esc(c)}</button>`).join('')}
-        </div>
-        <div class="chips" style="margin-top:14px">
-          <button class="chip ${!vegOnly ? 'on' : ''}" id="chipAll">All items</button>
-          <button class="chip ${vegOnly ? 'on' : ''}" id="chipVeg">🟢 Veg only</button>
-        </div>
-        ${visible.length ? groups.map((cat) => {
-          const list = visible.filter((i) => i.category === cat);
-          return list.length ? `<div class="heading">${esc(cat)}</div>${list.map(dishHtml).join('')}` : '';
-        }).join('') : '<div class="empty" style="margin-top:18px">No dishes match. Try another search.</div>'}
-        <p class="muted" style="text-align:center;margin-top:22px">Powered by <strong>tableflow</strong></p>
-      </main>
-    </div>
-    ${n ? `<div class="cartbar"><button class="cart" id="cartbar"><span>${n} item${n > 1 ? 's' : ''} · ${rs(total)}</span><span>View cart →</span></button></div>` : ''}`;
-    const search = document.getElementById('search');
-    let searchTimer = null;
-    search.oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { searchQ = search.value.trim().toLowerCase(); const pos = search.selectionStart; render(); const s2 = document.getElementById('search'); if (s2) { s2.focus(); s2.setSelectionRange(pos, pos); } }, 180); };
-    app.querySelectorAll('[data-cat]').forEach((b) => b.onclick = () => { activeCat = b.dataset.cat; render(); });
-    document.getElementById('chipAll').onclick = () => { vegOnly = false; render(); };
-    document.getElementById('chipVeg').onclick = () => { vegOnly = true; render(); };
-    app.querySelectorAll('[data-inc]').forEach((b) => b.onclick = () => {
-      const id = Number(b.dataset.inc); const item = data.items.find((i) => i.id === id);
-      const cur = cart.get(id) || 0;
-      if (cur >= Number(item.stock)) return toast('Only ' + item.stock + ' left');
-      cart.set(id, cur + 1); render();
-      const q = document.getElementById('qty-' + id); if (q) q.classList.add('pop');
-      toast(item.name + ' added to cart');
-    });
-    app.querySelectorAll('[data-dec]').forEach((b) => b.onclick = () => {
-      const id = Number(b.dataset.dec); const cur = (cart.get(id) || 0) - 1;
-      if (cur <= 0) cart.delete(id); else cart.set(id, cur);
-      render();
-    });
-    const bar = document.getElementById('cartbar');
-    if (bar) bar.onclick = showCart;
-    showLastOrder();
-  }
-  async function showLastOrder() {
-    const id = localStorage.getItem(lastOrderKey);
-    const box = document.getElementById('lastOrder');
-    if (!id || !box) return;
-    try {
-      const tok = localStorage.getItem(lastOrderKey + '_token') || ''; const o = await api('/api/order-status/' + id + (tok ? '?t=' + encodeURIComponent(tok) : ''));
-      box.innerHTML = `<div class="card"><div class="spread"><strong>Your order #${o.id} · ${esc(o.tableLabel)}</strong>${statusBadge(o.status)}</div>
-        <div class="muted">${o.items.map((i) => esc(i.name) + ' × ' + i.qty).join(', ')} · ${rs(o.total)}</div>
-        ${o.status === 'Rejected' ? `<div class="error">Sorry, this order was rejected: ${esc(o.rejectReason)}</div>` : ''}
-        <a href="/order/${o.id}">Track order →</a></div>`;
-    } catch {}
-  }
-  function showCart() {
-    const { total } = cartCount();
-    const idempotencyKey = 'ord-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
-    const sheet = document.createElement('div');
-    sheet.className = 'sheet';
-    sheet.innerHTML = `<div class="panel">
-      <div class="spread"><h2>Your cart · ${esc(data.table.label)}</h2><button class="btn secondary small" id="closeCart">Close</button></div>
-      ${[...cart].map(([id, qty]) => { const i = data.items.find((x) => x.id === id); return `<div class="spread" style="padding:10px 0;border-bottom:1px solid #eee"><span>${esc(i.name)} × ${qty}</span><strong>${rs(i.price * qty)}</strong></div>`; }).join('')}
-      <div class="spread" style="padding:12px 0"><strong>Total</strong><strong>${rs(total)}</strong></div>
-      <label>Note for kitchen (optional)</label>
-      <textarea id="note" rows="2" placeholder="Less spicy, no onion…"></textarea>
-      <div id="cartErr"></div>
-      <button class="btn" id="placeOrder" style="width:100%;padding:15px;font-size:14.5px">Place order</button>
-    </div>`;
-    document.body.appendChild(sheet);
-    sheet.querySelector('#closeCart').onclick = () => sheet.remove();
-    sheet.onclick = (e) => { if (e.target === sheet) sheet.remove(); };
-    sheet.querySelector('#placeOrder').onclick = async (e) => {
-      e.target.disabled = true; e.target.textContent = 'Placing order…';
-      try {
-        const out = await api('/api/order', {
-          slug, code, deviceId, idempotencyKey,
-          note: sheet.querySelector('#note').value,
-          items: [...cart].map(([itemId, qty]) => ({ itemId, qty })),
-        });
-        localStorage.setItem(lastOrderKey, out.orderId); if (out.statusToken) localStorage.setItem(lastOrderKey + '_token', out.statusToken);
-        // Order placed: empty the cart completely (state + drawer + cart bar)
-        // BEFORE leaving, so Back/menu never shows the ordered items again.
-        // On failure (catch below) the cart is left untouched for retry.
-        cart.clear();
-        try { sessionStorage.removeItem(`qr_cart_${slug}_${code}`); localStorage.removeItem(`qr_cart_${slug}_${code}`); } catch {}
-        sheet.remove();
-        render();
-        location.href = '/order/' + out.orderId + (out.statusToken ? '?t=' + encodeURIComponent(out.statusToken) : '');
-      } catch (err) {
-        sheet.querySelector('#cartErr').innerHTML = `<div class="error">${esc(err.message)}</div>`;
-        e.target.disabled = false; e.target.textContent = 'Place order';
-      }
-    };
-  }
-  render();
-  // Background refresh of the cached menu: swap in fresh data only if it
-  // actually changed and the customer is not mid-cart/mid-search.
-  if (cached && data === cached.data) {
-    freshP.then((d) => {
-      if (JSON.stringify(d) === JSON.stringify(data)) return;
-      if (document.querySelector('.sheet') || searchQ) return;
-      data = d;
-      cats = [...new Set(data.items.map((i) => i.category))];
-      render();
-    }).catch(() => {});
-  }
-}
-
-async function orderStatusPage(id) {
-  async function render() {
-    try {
-      const tok = new URLSearchParams(location.search).get('t') || '';
-      const o = await api('/api/order-status/' + id + (tok ? '?t=' + encodeURIComponent(tok) : ''));
-      const steps = ['Placed', 'Confirmed', 'Preparing', 'Ready', 'Served'];
-      const idx = steps.indexOf(o.status);
-      app.innerHTML = `<div class="cust fade"><div class="cust-head"><div class="kicker">Welcome to</div><div class="name">${esc(o.restaurant)}</div></div><main>
-        <div class="card" style="text-align:center">
-          ${o.status === 'Rejected' ? '<div class="success-check" style="background:var(--red)">!</div>' : '<div class="success-check">✓</div>'}
-          <h2>${o.status === 'Rejected' ? 'Order rejected' : 'Order placed!'}</h2>
-          <p style="margin:8px 0">Order <strong>#${o.id}</strong> · ${esc(o.tableLabel)} · ${rs(o.total)}</p>
-          ${o.status === 'Rejected' ? `<div class="error">Reason: ${esc(o.rejectReason)}</div>`
-            : `<div class="steps">${steps.map((s, i) => `<div class="${i <= idx ? 'done' : ''}"><div class="dot"></div>${s}</div>`).join('')}</div>
-               <p class="muted">Status updates automatically. You can keep this page open.</p>`}
-          ${o.items.map((i) => `<div class="line"><span>${esc(i.name)} × ${i.qty}</span><strong>${rs(i.price * i.qty)}</strong></div>`).join('')}
-          <p class="muted" style="margin-top:16px">Powered by <strong>tableflow</strong></p>
-        </div></main></div>`;
-      if (['Served', 'Rejected'].includes(o.status)) stopPoll();
-    } catch (e) {
-      app.innerHTML = topbar('Order', '') + `<div class="wrap"><div class="error">${esc(e.message)}</div></div>`;
-      stopPoll();
-    }
-  }
-  await render();
-  startPoll(render, 4000);
-}
-
 /* ---------------- JOIN / OWNER ---------------- */
 function joinPage() {
   app.innerHTML = authShell('Create your account', 'Add your restaurant', `
@@ -458,7 +136,7 @@ async function ownerPage() {
     app.querySelectorAll('.bottom-nav [data-tab]').forEach((x) => x.classList.toggle('on', x.dataset.tab === navTab));
     document.getElementById('ownerTitle').textContent = titles[tab][0];
     document.getElementById('ownerSub').textContent = titles[tab][1];
-    stopPoll(); ownerTab(tab);
+    runCleanups(); ownerTab(tab);
     window.scrollTo({ top: 0 });
   };
   app.querySelectorAll('.bottom-nav [data-tab]').forEach((b) => b.onclick = () => ownerGo(b.dataset.tab));
@@ -531,11 +209,18 @@ async function ownerTab(tab) {
     box.querySelectorAll('[data-go]').forEach((b) => b.onclick = () => ownerGo(b.dataset.go));
   }
   if (tab === 'orders') {
-    const render = async () => {
-      const { orders } = await api('/api/owner/orders');
+    // Realtime push (SSE) — no polling.
+    const paint = (orders) => {
       box.innerHTML = backBtn + (orders.length ? '<div class="orders-grid">' + orders.map((o) => orderCard(o)).join('') + '</div>' : '<div class="empty">No orders yet.</div>'); wireBack();
     };
-    await render(); wireBack(); startPoll(render, 6000);
+    box.innerHTML = backBtn + '<div class="empty">Loading orders…</div>'; wireBack();
+    if (window.EventSource) {
+      const es = new EventSource('/api/kitchen/events?all=1');
+      es.addEventListener('orders', (ev) => { try { paint(JSON.parse(ev.data).orders); } catch {} });
+      onCleanup(() => es.close());
+    } else {
+      const { orders } = await api('/api/owner/orders'); paint(orders);
+    }
   }
   if (tab === 'menu') {
     const { items } = await api('/api/owner/menu');
@@ -563,10 +248,12 @@ async function ownerTab(tab) {
       const img = new Image();
       img.onload = () => {
         const c = document.createElement('canvas');
-        const scale = Math.min(1, 700 / img.width);
-        c.width = img.width * scale; c.height = img.height * scale;
+        const scale = Math.min(1, 640 / Math.max(img.width, img.height));
+        c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
         c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-        photoData = c.toDataURL('image/jpeg', 0.78);
+        // Compressed WebP; fall back to JPEG where canvas WebP is unsupported.
+        photoData = c.toDataURL('image/webp', 0.72);
+        if (!photoData.startsWith('data:image/webp')) photoData = c.toDataURL('image/jpeg', 0.78);
         document.getElementById('photoPrev').innerHTML = `<img src="${photoData}" style="width:140px;border-radius:9px;margin-bottom:10px">`;
       };
       img.src = URL.createObjectURL(file);
@@ -707,9 +394,10 @@ async function kitchenPage() {
     } catch {}
   }
   const nextBtn = { Placed: ['Confirmed', 'Confirm order'], Confirmed: ['Preparing', 'Start preparing'], Preparing: ['Ready', 'Mark ready'], Ready: ['Served', 'Mark served'] };
-  async function render() {
+  let lastOrders = [];
+  function render(orders) {
+    lastOrders = orders;
     try {
-      const { orders } = await api('/api/kitchen/orders');
       const newOnes = orders.filter((o) => o.status === 'Placed' && !knownIds.has(o.id));
       if (!firstLoad && newOnes.length) { beep(); toast('New order from ' + newOnes[0].table_label); }
       knownIds = new Set(orders.map((o) => o.id)); firstLoad = false;
@@ -722,7 +410,7 @@ async function kitchenPage() {
       const filterLabel = { All: 'All orders', Placed: 'New', Preparing: 'Preparing', Ready: 'Ready' };
       document.getElementById('kTabs').innerHTML = filters.map((f) =>
         `<button data-kfilter="${f}" class="${kFilter === f ? 'on' : ''}">${filterLabel[f]}</button>`).join('');
-      app.querySelectorAll('[data-kfilter]').forEach((b) => b.onclick = () => { kFilter = b.dataset.kfilter; render(); });
+      app.querySelectorAll('[data-kfilter]').forEach((b) => b.onclick = () => { kFilter = b.dataset.kfilter; render(lastOrders); });
       const shown = orders.filter((o) => kFilter === 'All' || o.status === kFilter || (kFilter === 'Preparing' && o.status === 'Confirmed'));
       document.getElementById('orders').innerHTML = shown.length ? '<div class="orders-grid">' + shown.map((o) => {
         const next = nextBtn[o.status];
@@ -732,21 +420,27 @@ async function kitchenPage() {
         </div>`);
       }).join('') + '</div>' : '<div class="empty">No active orders here. New orders will appear automatically.</div>';
       app.querySelectorAll('[data-status]').forEach((b) => b.onclick = () => withBusy(b, async () => {
-        try { await api('/api/kitchen/order-status', { orderId: Number(b.dataset.id), status: b.dataset.status }); toast('Order updated'); }
+        try { const out = await api('/api/kitchen/order-status', { orderId: Number(b.dataset.id), status: b.dataset.status }); toast('Order updated'); if (out.orders) render(out.orders); }
         catch (e) { toast(e.message); }
-        await render(); // reconcile with server truth either way
       }));
       app.querySelectorAll('[data-reject]').forEach((b) => b.onclick = async () => {
         const reason = prompt('Reason for rejecting (customer will see this):', 'Item finished');
         if (reason === null) return;
-        await withBusy(b, async () => { try { await api('/api/kitchen/order-status', { orderId: Number(b.dataset.reject), status: 'Rejected', reason }); } catch (e) { toast(e.message); } await render(); });
+        await withBusy(b, async () => { try { const out = await api('/api/kitchen/order-status', { orderId: Number(b.dataset.reject), status: 'Rejected', reason }); if (out.orders) render(out.orders); } catch (e) { toast(e.message); } });
       });
     } catch (e) {
       document.getElementById('offline').classList.remove('hidden');
     }
   }
-  await render();
-  startPoll(render, 4000);
+  // Realtime push (SSE) — no polling. Initial snapshot arrives as first event.
+  if (window.EventSource) {
+    const es = new EventSource('/api/kitchen/events');
+    es.addEventListener('orders', (ev) => { try { render(JSON.parse(ev.data).orders); } catch {} });
+    es.onerror = () => { /* EventSource reconnects automatically */ };
+    onCleanup(() => es.close());
+  } else {
+    const { orders } = await api('/api/kitchen/orders'); render(orders);
+  }
 }
 
 /* ---------------- SUPER ADMIN ---------------- */
@@ -868,18 +562,3 @@ async function superPage() {
   });
 }
 
-/* ---------------- ROUTER ---------------- */
-function route() {
-  stopPoll();
-  const path = location.pathname;
-  let m;
-  if (path === '/') return homePage();
-  if (path === '/join') return joinPage();
-  if (path === '/owner') return ownerPage();
-  if (path === '/kitchen') return kitchenPage();
-  if (path === '/superadmin') return superPage();
-  if ((m = path.match(/^\/t\/([^/]+)\/([^/]+)$/))) return customerPage(decodeURIComponent(m[1]), decodeURIComponent(m[2]));
-  if ((m = path.match(/^\/order\/(\d+)$/))) return orderStatusPage(m[1]);
-  app.innerHTML = topbar('Tableflow', '') + '<div class="wrap"><div class="error">Page not found.</div></div>';
-}
-route();

@@ -82,16 +82,18 @@ async function main() {
   check('no secrets in audit log', !JSON.stringify(events.data).includes('demo123') && !JSON.stringify(events.data).includes('Boss@2026'));
 
   // menu + price tamper + idempotency
-  const menu = (await req('GET', `/api/menu/spice-route-demo/${t1.code}`)).data;
+  const pointer = (await req('GET', `/api/menu/spice-route-demo/${t1.code}`)).data;
+  const menu = (await req('GET', pointer.menuUrl)).data;
   const bc = menu.items.find((i) => i.name === 'Butter Chicken');
-  const stockBefore = bc.stock;
+  // Snapshot stock is availability-capped; exact stock lives in owner menu.
+  const stockBefore = (await req('GET', '/api/owner/menu', null, owner.cookie)).data.items.find((i) => i.id === bc.id).stock;
   const orderBody = { slug: 'spice-route-demo', code: t1.code, deviceId: 'test-dev', idempotencyKey: 'test-key-123456', note: "x'; DROP TABLE orders;-- <script>alert(1)</script>", items: [{ itemId: bc.id, qty: 2, price: 1 }], total: 1, restaurantId: 999 };
   const o1 = await req('POST', '/api/order', orderBody);
   check('order placed, server price', o1.status === 200 && o1.data.total === bc.price * 2, JSON.stringify(o1.data));
   const o2 = await req('POST', '/api/order', orderBody);
   check('idempotent duplicate = same order', o2.data.orderId === o1.data.orderId && o2.data.duplicate === true);
-  const menu2 = (await req('GET', `/api/menu/spice-route-demo/${t1.code}`)).data;
-  check('stock decremented once', menu2.items.find((i) => i.id === bc.id).stock === stockBefore - 2);
+  const ownerMenu = (await req('GET', '/api/owner/menu', null, owner.cookie)).data;
+  check('stock decremented once', ownerMenu.items.find((i) => i.id === bc.id).stock === stockBefore - 2);
   check('order status needs token', (await req('GET', '/api/order-status/' + o1.data.orderId)).status === 403);
   check('order status with token', (await req('GET', `/api/order-status/${o1.data.orderId}?t=${o1.data.statusToken}`)).status === 200);
   check('injection note stored as text, orders intact', (await req('GET', '/api/kitchen/orders', null, kitchen.cookie)).data.orders.some((o) => o.id === o1.data.orderId));
