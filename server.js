@@ -151,9 +151,9 @@ function securityHeaders(res) {
     "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'");
   if (IS_PROD) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
 }
-function sendJson(res, code, obj) {
+function sendJson(res, code, obj, cacheControl = 'no-store') {
   const body = JSON.stringify(obj);
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': cacheControl });
   res.end(body);
 }
 const MAX_BODY = 1_200_000; // photo data-URLs are the largest legit payload
@@ -200,17 +200,19 @@ async function logEvent(req, event, auth, detail = '', restaurantId = null) {
 }
 // DB-backed fixed-window rate limit (survives serverless instances).
 async function rateLimit(key, limit, windowSec) {
-  const now = Date.now();
-  const rows = await query(`SELECT * FROM ${S}rate_limits WHERE key=$1`, [key]);
-  const start = rows[0] ? new Date(rows[0].window_start).getTime() : 0;
-  if (!rows[0] || now - start > windowSec * 1000) {
-    if (rows[0]) await query(`UPDATE ${S}rate_limits SET window_start=$1,count=1 WHERE key=$2`, [new Date(now).toISOString(), key]);
-    else await query(`INSERT INTO ${S}rate_limits (key,window_start,count) VALUES ($1,$2,1)`, [key, new Date(now).toISOString()]);
-    return true;
-  }
-  const count = Number(rows[0].count) + 1;
-  await query(`UPDATE ${S}rate_limits SET count=$1 WHERE key=$2`, [count, key]);
-  return count <= limit;
+  // Single atomic upsert (was SELECT + INSERT/UPDATE = 2 sequential round trips
+  // on every request, including every customer menu load). Same window/count
+  // semantics: first hit in a window counts 1, window resets after windowSec.
+  const now = new Date();
+  const cutoff = new Date(now.getTime() - windowSec * 1000).toISOString();
+  const rows = await query(
+    `INSERT INTO ${S}rate_limits (key,window_start,count) VALUES ($1,$2,1)
+     ON CONFLICT(key) DO UPDATE SET
+       count = CASE WHEN ${S}rate_limits.window_start < $3 THEN 1 ELSE ${S}rate_limits.count + 1 END,
+       window_start = CASE WHEN ${S}rate_limits.window_start < $3 THEN $2 ELSE ${S}rate_limits.window_start END
+     RETURNING count`,
+    [key, now.toISOString(), cutoff]);
+  return Number(rows[0].count) <= limit;
 }
 // Verify token_version against DB so logout/password-change revokes old sessions.
 async function resolveAuth(req, res) {
@@ -320,14 +322,16 @@ const DEMO_ITEMS = [
   ['Gulab Jamun', 89, 'Desserts', 1, '/img/gulab-jamun.svg'],
 ];
 async function seedDemo() {
-  const existing = await query(`SELECT id FROM ${S}restaurants WHERE slug=$1`, ['spice-route-demo']);
+  // One query for both checks (runs on every serverless cold start).
+  const existing = await query(
+    `SELECT r.id, (SELECT value FROM ${S}settings WHERE key='demo_logins_disabled_v1') AS demo_disabled
+     FROM ${S}restaurants r WHERE r.slug=$1`, ['spice-route-demo']);
   if (existing[0]) {
     // Production: demo restaurant stays viewable/orderable for customer demo, but
     // demo owner/kitchen logins are disabled (random password + session revocation),
     // exactly once. Existing demo orders remain in the demo restaurant only.
     if (IS_PROD && process.env.SEED_DEMO !== '1') {
-      const done = await query(`SELECT value FROM ${S}settings WHERE key='demo_logins_disabled_v1'`);
-      if (!done[0]) {
+      if (!existing[0].demo_disabled) {
         const rid = existing[0].id;
         await query(`UPDATE ${S}restaurants SET password_hash=$1, token_version=token_version+1 WHERE id=$2`, [hashPassword(crypto.randomBytes(24).toString('hex')), rid]);
         await query(`UPDATE ${S}kitchen_users SET password_hash=$1, token_version=token_version+1 WHERE restaurant_id=$2`, [hashPassword(crypto.randomBytes(24).toString('hex')), rid]);
@@ -383,27 +387,43 @@ async function api(req, res, url) {
 
   /* ---- public / customer ---- */
   if (p === '/api/demo-info' && method === 'GET') {
-    const r = (await query(`SELECT * FROM ${S}restaurants WHERE slug='spice-route-demo'`))[0];
-    if (!r) return sendJson(res, 404, { error: 'No demo' });
-    const tables = await query(`SELECT label,code FROM ${S}dining_tables WHERE restaurant_id=$1 ORDER BY id`, [r.id]);
-    return sendJson(res, 200, { slug: r.slug, name: r.name, tables });
+    const rows = await query(
+      `SELECT r.slug, r.name, t.label, t.code FROM ${S}restaurants r
+       LEFT JOIN ${S}dining_tables t ON t.restaurant_id = r.id
+       WHERE r.slug='spice-route-demo' ORDER BY t.id`);
+    if (!rows[0]) return sendJson(res, 404, { error: 'No demo' });
+    const tables = rows.filter((x) => x.code).map((x) => ({ label: x.label, code: x.code }));
+    return sendJson(res, 200, { slug: rows[0].slug, name: rows[0].name, tables },
+      'private, max-age=30, stale-while-revalidate=120');
   }
   let m = p.match(/^\/api\/menu\/([^/]+)\/([^/]+)$/);
   if (m && method === 'GET') {
-    if (!(await rateLimit('menu:' + clientIp(req), 300, 300))) return sendJson(res, 429, { error: 'Too many requests. Thoda ruk kar try karo.' });
-    const r = (await query(`SELECT * FROM ${S}restaurants WHERE slug=$1`, [decodeURIComponent(m[1])]))[0];
+    // Rate-limit check and restaurant lookup in parallel, then table + items in
+    // parallel (was 5 sequential DB round trips before the menu could render).
+    const [rlOk, rRows] = await Promise.all([
+      rateLimit('menu:' + clientIp(req), 300, 300),
+      query(`SELECT * FROM ${S}restaurants WHERE slug=$1`, [decodeURIComponent(m[1])]),
+    ]);
+    if (!rlOk) return sendJson(res, 429, { error: 'Too many requests. Thoda ruk kar try karo.' });
+    const r = rRows[0];
     if (!r) return sendJson(res, 404, { error: 'Restaurant not found' });
-    const t = (await query(`SELECT * FROM ${S}dining_tables WHERE restaurant_id=$1 AND code=$2`, [r.id, decodeURIComponent(m[2])]))[0];
+    const [tRows, items] = await Promise.all([
+      query(`SELECT * FROM ${S}dining_tables WHERE restaurant_id=$1 AND code=$2`, [r.id, decodeURIComponent(m[2])]),
+      query(`SELECT id,name,price,photo_url,stock,category,veg FROM ${S}menu_items WHERE restaurant_id=$1 AND is_active=1 ORDER BY category,name`, [r.id]),
+    ]);
+    const t = tRows[0];
     if (!t) {
       // QR-code guessing / enumeration brake
       if (!(await rateLimit('qr-fail:' + clientIp(req), 30, 600))) await logEvent(req, 'qr_enumeration_suspected', null, 'slug=' + r.slug, r.id);
       return sendJson(res, 404, { error: 'Table not found. Please scan the QR code on your table again.' });
     }
-    const items = await query(`SELECT id,name,price,photo_url,stock,category,veg FROM ${S}menu_items WHERE restaurant_id=$1 AND is_active=1 ORDER BY category,name`, [r.id]);
+    // Short private cache: repeat scans/back-navigation render instantly; stock
+    // and open/paused state refresh within seconds, and order placement always
+    // re-validates price/stock server-side.
     return sendJson(res, 200, {
       restaurant: { name: r.name, slug: r.slug }, table: { label: t.label, code: t.code },
       open: effectiveActive(r), items,
-    });
+    }, 'private, max-age=10, stale-while-revalidate=30');
   }
   if (p === '/api/order' && method === 'POST') {
     const { slug, code, items, note, deviceId } = body;
@@ -863,8 +883,9 @@ const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css
 const server = http.createServer(async (req, res) => {
   try {
     securityHeaders(res);
-    await ensureInit();
     const url = new URL(req.url, 'http://localhost');
+    // Static files must never wait on DB init (cold start). Only API needs it.
+    if (url.pathname.startsWith('/api/')) await ensureInit();
     if (req.method === 'POST' && url.pathname.startsWith('/api/')) {
       const origin = req.headers.origin;
       if (origin) {
@@ -881,9 +902,16 @@ const server = http.createServer(async (req, res) => {
     if (!(file === pub || file.startsWith(pub + path.sep)) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
       file = path.join(pub, 'index.html'); // SPA fallback for /t/..., /owner, /kitchen, /superadmin, /join
     }
+    const ext = path.extname(file);
+    // index.html always revalidates (it points at versioned assets); app.js /
+    // style.css are versioned via ?v= in index.html so they can cache hard;
+    // dish images cache for a week. Bump ?v= in index.html on every release.
+    const cache = ext === '.html' ? 'no-cache'
+      : (ext === '.js' || ext === '.css') ? 'public, max-age=31536000, immutable'
+      : 'public, max-age=604800, stale-while-revalidate=86400';
     res.writeHead(200, {
-      'Content-Type': MIME[path.extname(file)] || 'application/octet-stream',
-      'Cache-Control': 'no-cache',
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      'Cache-Control': cache,
     });
     fs.createReadStream(file).pipe(res);
   } catch (e) {
@@ -892,6 +920,9 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// Warm DB init as soon as a serverless instance boots, in parallel with the
+// first static-file response, instead of starting it on the first API call.
+ensureInit().catch(() => {});
 server.headersTimeout = 30000;
 server.requestTimeout = 60000;
 server.keepAliveTimeout = 5000;

@@ -180,3 +180,7 @@ button:active, .btn:active { transform: scale(.97); }
 button.busy { opacity: .65; pointer-events: none; }
 button:disabled { opacity: .6; }
 @media (max-width: 640px) { button, .btn { min-height: 40px; } }
+
+/* Menu loading skeleton (instant shell while the menu API responds) */
+.skel{height:118px;border-radius:16px;margin:14px 0;background:linear-gradient(100deg,#f1ece6 40%,#faf6f1 50%,#f1ece6 60%);background-size:200% 100%;animation:skel 1.2s infinite}
+@keyframes skel{to{background-position:-200% 0}}

@@ -101,8 +101,8 @@ function authShell(title, sub, inner) {
 
 /* ---------------- HOME ---------------- */
 async function homePage() {
-  let demo = null;
-  try { demo = await api('/api/demo-info'); } catch {}
+  // Render the shell instantly; the demo box fills in when its API returns
+  // instead of blocking the whole page on it.
   app.innerHTML = `
   <div class="topbar"><div class="wrap">${brand}<div class="row"><a class="btn secondary small" href="/owner">Owner login</a><a class="btn secondary small" href="/kitchen">Kitchen login</a></div></div></div>
   <div class="hero-band fade"><div class="wrap">
@@ -111,27 +111,44 @@ async function homePage() {
     <p>Har table par QR code lagao. Customer scan karke khud order karega — koi app download nahi, koi login nahi. Order seedha kitchen me jayega, table number ke saath.</p>
     <div class="row"><a class="btn" href="/join">Add your restaurant</a><a class="btn secondary" href="/owner">Owner login</a></div>
   </div></div>
-  <div class="wrap fade">
-    ${demo ? `<div class="panel"><div class="panelhead"><h2>Try the demo — ${esc(demo.name)}</h2><span class="live-pill">● DEMO LIVE</span></div>
+  <div class="wrap fade"><div id="demoBox"></div></div>`;
+  try {
+    const demo = await api('/api/demo-info');
+    const box = document.getElementById('demoBox');
+    if (box && demo) box.innerHTML = `<div class="panel"><div class="panelhead"><h2>Try the demo — ${esc(demo.name)}</h2><span class="live-pill">● DEMO LIVE</span></div>
       <p class="muted" style="margin-bottom:12px">Customer bankar order karo, phir kitchen login karke order confirm karo.</p>
       <div class="row">${demo.tables.map((t) => `<a class="btn secondary small" href="/t/${encodeURIComponent(demo.slug)}/${encodeURIComponent(t.code)}">${esc(t.label)} menu</a>`).join('')}</div>
       <p style="margin-top:14px" class="muted">Customer demo hai — table menu kholkar order try karo. Owner/kitchen demo login production me band hai.</p>
-    </div>` : ''}
-  </div>`;
+    </div>`;
+  } catch {}
 }
 
 /* ---------------- CUSTOMER ---------------- */
 async function customerPage(slug, code) {
-  let data;
-  try { data = await api(`/api/menu/${encodeURIComponent(slug)}/${encodeURIComponent(code)}`); }
-  catch (e) { app.innerHTML = topbar('Tableflow', '') + `<div class="wrap"><div class="error">${esc(e.message)}</div></div>`; return; }
+  // Instant paint: render the last seen menu for this table from session cache
+  // immediately, then refresh in the background (stale-while-revalidate).
+  // First-ever scan shows a skeleton shell instead of a blank spinner page.
+  const menuCacheKey = `qr_menu_${slug}_${code}`;
+  let cached = null;
+  try { cached = JSON.parse(sessionStorage.getItem(menuCacheKey) || 'null'); } catch {}
+  let data = cached && Date.now() - cached.at < 5 * 60 * 1000 ? cached.data : null;
+  const freshP = api(`/api/menu/${encodeURIComponent(slug)}/${encodeURIComponent(code)}`)
+    .then((d) => { try { sessionStorage.setItem(menuCacheKey, JSON.stringify({ at: Date.now(), data: d })); } catch {} return d; });
+  if (!data) {
+    app.innerHTML = `<div class="cust fade"><div class="cust-head">
+      <div class="kicker">Welcome to</div><div class="name">Menu load ho raha hai…</div></div>
+      <main>${'<div class="skel"></div>'.repeat(4)}
+      <p class="muted" style="text-align:center">Powered by <strong>tableflow</strong></p></main></div>`;
+    try { data = await freshP; }
+    catch (e) { app.innerHTML = topbar('Tableflow', '') + `<div class="wrap"><div class="error">${esc(e.message)}</div></div>`; return; }
+  }
   const cart = new Map();
   const deviceId = localStorage.getItem('qr_device') || (() => { const id = Math.random().toString(36).slice(2); localStorage.setItem('qr_device', id); return id; })();
   const lastOrderKey = `qr_last_order_${slug}_${code}`;
-  const cats = [...new Set(data.items.map((i) => i.category))];
+  let cats = [...new Set(data.items.map((i) => i.category))];
   const catEmoji = (c) => /burger/i.test(c) ? '🍔' : /pizza/i.test(c) ? '🍕' : /biryani|rice/i.test(c) ? '🍛' : /south|dosa/i.test(c) ? '🥞' : /chinese|noodle/i.test(c) ? '🍜' : /beverage|drink|coffee/i.test(c) ? '🥤' : /dessert|sweet/i.test(c) ? '🍰' : /bread|naan/i.test(c) ? '🫓' : /starter/i.test(c) ? '🍢' : '🍽️';
   let activeCat = 'All', vegOnly = false, searchQ = '';
-  function cartCount() { let n = 0, total = 0; for (const [id, qty] of cart) { const it = data.items.find((i) => i.id === id); n += qty; total += it.price * qty; } return { n, total }; }
+  function cartCount() { let n = 0, total = 0; for (const [id, qty] of cart) { const it = data.items.find((i) => i.id === id); if (!it) continue; n += qty; total += it.price * qty; } return { n, total }; }
   function dishHtml(i) {
     const qty = cart.get(i.id) || 0;
     const soldOut = Number(i.stock) <= 0;
@@ -245,7 +262,13 @@ async function customerPage(slug, code) {
           items: [...cart].map(([itemId, qty]) => ({ itemId, qty })),
         });
         localStorage.setItem(lastOrderKey, out.orderId); if (out.statusToken) localStorage.setItem(lastOrderKey + '_token', out.statusToken);
+        // Order placed: empty the cart completely (state + drawer + cart bar)
+        // BEFORE leaving, so Back/menu never shows the ordered items again.
+        // On failure (catch below) the cart is left untouched for retry.
+        cart.clear();
+        try { sessionStorage.removeItem(`qr_cart_${slug}_${code}`); localStorage.removeItem(`qr_cart_${slug}_${code}`); } catch {}
         sheet.remove();
+        render();
         location.href = '/order/' + out.orderId + (out.statusToken ? '?t=' + encodeURIComponent(out.statusToken) : '');
       } catch (err) {
         sheet.querySelector('#cartErr').innerHTML = `<div class="error">${esc(err.message)}</div>`;
@@ -254,6 +277,17 @@ async function customerPage(slug, code) {
     };
   }
   render();
+  // Background refresh of the cached menu: swap in fresh data only if it
+  // actually changed and the customer is not mid-cart/mid-search.
+  if (cached && data === cached.data) {
+    freshP.then((d) => {
+      if (JSON.stringify(d) === JSON.stringify(data)) return;
+      if (document.querySelector('.sheet') || searchQ) return;
+      data = d;
+      cats = [...new Set(data.items.map((i) => i.category))];
+      render();
+    }).catch(() => {});
+  }
 }
 
 async function orderStatusPage(id) {

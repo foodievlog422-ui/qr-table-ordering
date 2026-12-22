@@ -213,7 +213,16 @@ const MIGRATIONS = [
   `ALTER TABLE ${SCHEMA}.kitchen_users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1`,
 ];
 
+// Bump when DDL/MIGRATIONS change so existing databases re-run the full init once.
+const SCHEMA_VERSION = '3';
+
 async function initDb() {
+  // Fast path (every serverless cold start): one indexed lookup instead of ~33
+  // sequential DDL/migration round trips to the pooled Postgres.
+  try {
+    const rows = await query(`SELECT value FROM ${SCHEMA}.settings WHERE key='schema_version'`);
+    if (rows[0] && rows[0].value === SCHEMA_VERSION) return;
+  } catch { /* settings table does not exist yet -> full init below */ }
   if (mode === 'postgres') {
     await pool.query(`CREATE SCHEMA IF NOT EXISTS ${SCHEMA}`);
   }
@@ -221,6 +230,9 @@ async function initDb() {
   for (const sql of MIGRATIONS) {
     try { await query(sql); } catch { /* column/index already exists */ }
   }
+  await query(
+    `INSERT INTO ${SCHEMA}.settings (key,value) VALUES ('schema_version',$1)
+     ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value`, [SCHEMA_VERSION]);
 }
 
 module.exports = { query, tx, initDb, mode, SCHEMA };
