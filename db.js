@@ -79,16 +79,24 @@ async function tx(fn) {
       client.release();
     }
   }
-  sqlite.exec('BEGIN IMMEDIATE');
-  try {
-    const out = await fn(query);
-    sqlite.exec('COMMIT');
-    return out;
-  } catch (e) {
-    try { sqlite.exec('ROLLBACK'); } catch {}
-    throw e;
-  }
+  // SQLite is a single connection: serialize transactions so concurrent
+  // requests queue instead of failing with "cannot start a transaction".
+  const run = async () => {
+    sqlite.exec('BEGIN IMMEDIATE');
+    try {
+      const out = await fn(query);
+      sqlite.exec('COMMIT');
+      return out;
+    } catch (e) {
+      try { sqlite.exec('ROLLBACK'); } catch {}
+      throw e;
+    }
+  };
+  const result = sqliteTxChain.then(run, run);
+  sqliteTxChain = result.catch(() => {});
+  return result;
 }
+let sqliteTxChain = Promise.resolve();
 
 const DDL = [
   `CREATE TABLE IF NOT EXISTS ${SCHEMA}.restaurants (
@@ -215,10 +223,24 @@ const MIGRATIONS = [
   `ALTER TABLE ${SCHEMA}.restaurants ADD COLUMN menu_version INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE ${SCHEMA}.restaurants ADD COLUMN menu_snapshot TEXT`,
   `ALTER TABLE ${SCHEMA}.restaurants ADD COLUMN menu_published_at TEXT`,
+  // Menu price integrity (audit 2026-12-22): whole rupees 1..100000, matching
+  // app-side strictPrice(). NOT VALID first so the constraint enforces all
+  // new/updated rows even if a legacy row somehow sits outside the range;
+  // VALIDATE then checks existing rows (every app write path already kept
+  // prices in range, so this is expected to pass; if it ever failed, the
+  // migration catch keeps the app booting and new writes stay enforced).
+  // SQLite cannot add table constraints after creation — that statement
+  // fails there and is ignored; app-side validation covers local dev.
+  `ALTER TABLE ${SCHEMA}.menu_items ADD CONSTRAINT menu_items_price_range CHECK (price >= 1 AND price <= 100000) NOT VALID`,
+  `ALTER TABLE ${SCHEMA}.menu_items VALIDATE CONSTRAINT menu_items_price_range`,
+  // Exactly ONE superadmin ever (owner rule): singleton column is pinned to
+  // 1 and uniquely indexed, so a second row cannot be inserted by any path.
+  `ALTER TABLE ${SCHEMA}.super_admins ADD CONSTRAINT super_admins_singleton_one CHECK (singleton = 1) NOT VALID`,
+  `ALTER TABLE ${SCHEMA}.super_admins VALIDATE CONSTRAINT super_admins_singleton_one`,
 ];
 
 // Bump when DDL/MIGRATIONS change so existing databases re-run the full init once.
-const SCHEMA_VERSION = '4';
+const SCHEMA_VERSION = '5';
 
 async function initDb() {
   // Fast path (every serverless cold start): one indexed lookup instead of ~33

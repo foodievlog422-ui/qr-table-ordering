@@ -61,14 +61,14 @@ async function main() {
   check('mass-assignment ignored (inactive, default price, owner role)', meB.data.role === 'owner' && meB.data.restaurant.active === false && meB.data.restaurant.monthly_price !== 1);
 
   // superadmin setup policy + create
-  check('weak superadmin pw rejected', (await req('POST', '/api/superadmin/setup', { username: 'boss', password: 'admin123' })).status === 400);
+  check('weak superadmin pw rejected', (await req('POST', '/api/superadmin/setup', { username: 'boss', password: 'admin123', bootstrapSecret: 'test-bootstrap-secret-at-least-32-chars-long' })).status === 400);
   const [supA, supB] = await Promise.all([
-    req('POST', '/api/superadmin/setup', { username: 'boss', password: 'Vault@2026secure' }),
-    req('POST', '/api/superadmin/setup', { username: 'boss2', password: 'Vault@2026secure' }),
+    req('POST', '/api/superadmin/setup', { username: 'boss', password: 'Vault@2026secure', bootstrapSecret: 'test-bootstrap-secret-at-least-32-chars-long' }),
+    req('POST', '/api/superadmin/setup', { username: 'boss2', password: 'Vault@2026secure', bootstrapSecret: 'test-bootstrap-secret-at-least-32-chars-long' }),
   ]);
   check('concurrent superadmin setup: exactly one wins', [supA.status, supB.status].sort().join() === '200,409', supA.status + '/' + supB.status);
   const sup = supA.status === 200 ? supA : supB;
-  check('superadmin setup once only', (await req('POST', '/api/superadmin/setup', { username: 'boss2', password: 'Vault@2026secure' })).status === 409);
+  check('superadmin setup once only', (await req('POST', '/api/superadmin/setup', { username: 'boss2', password: 'Vault@2026secure', bootstrapSecret: 'test-bootstrap-secret-at-least-32-chars-long' })).status === 409);
 
   // RBAC matrix
   check('unauth owner menu 401', (await req('GET', '/api/owner/menu')).status === 401);
@@ -169,7 +169,7 @@ async function main() {
     const list = (await req('GET', '/api/superadmin/restaurants', null, sup.cookie)).data.restaurants;
     const demoR = list.find((r) => r.slug === 'spice-route-demo');
     await req('POST', '/api/superadmin/restaurant/update', { id: demoR.id, status: 'inactive' }, sup.cookie);
-    const blocked = await req('POST', '/api/order', { slug: 'spice-route-demo', code: t1.code, deviceId: 'd2', items: [{ itemId: bc.id, qty: 1 }] });
+    const blocked = await req('POST', '/api/order', { slug: 'spice-route-demo', code: t1.code, deviceId: 'd2', idempotencyKey: 'test-key-suspended-1', items: [{ itemId: bc.id, qty: 1 }] });
     await req('POST', '/api/superadmin/restaurant/update', { id: demoR.id, status: 'active' }, sup.cookie);
     return blocked.status === 403;
   })());
@@ -180,7 +180,7 @@ async function main() {
 
 const child = spawn('node', ['server.js'], {
   cwd: path.join(__dirname, '..'),
-  env: { ...process.env, PORT: String(PORT), SQLITE_PATH: dbFile, SESSION_SECRET: 'test-secret-not-production', DATABASE_URL: '' },
+  env: { ...process.env, PORT: String(PORT), SQLITE_PATH: dbFile, SESSION_SECRET: 'test-secret-not-production', DATABASE_URL: '', SUPERADMIN_BOOTSTRAP_SECRET: 'test-bootstrap-secret-at-least-32-chars-long' },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 child.stderr.on('data', (d) => process.stderr.write('[server] ' + d));

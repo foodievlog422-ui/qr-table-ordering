@@ -2,13 +2,13 @@
 // Caches app shell + versioned menu JSON + images so the menu works offline
 // after the first visit. Staff portals and all non-GET requests bypass the
 // cache completely (network only), so owner/kitchen/superadmin are unaffected.
-const CACHE = 'tableflow-20261222e';
+const CACHE = 'tableflow-20261222f';
 const SHELL = [
   '/',
   '/index.html',
-  '/style.css?v=20261222e',
-  '/core.js?v=20261222e',
-  '/customer.js?v=20261222e',
+  '/style.css?v=20261222f',
+  '/core.js?v=20261222f',
+  '/customer.js?v=20261222f',
 ];
 
 self.addEventListener('install', (e) => {

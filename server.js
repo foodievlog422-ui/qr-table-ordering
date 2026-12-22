@@ -89,6 +89,34 @@ function totpVerify(secret, code) {
   return false;
 }
 const sha256 = (x) => crypto.createHash('sha256').update(String(x)).digest('hex');
+/* Strict whole-rupee price validation (audit 2026-12-22): parseInt silently
+   accepted "199abc" and truncated "199.50". Prices are integer rupees, so
+   accept only a whole number 1..100000 — as a JSON integer or a digits-only
+   string. Rejects trailing characters, fractions, negatives, zero,
+   out-of-range, non-finite and non-numeric types. Returns null if invalid. */
+function strictPrice(value) {
+  let n = null;
+  if (typeof value === 'number' && Number.isInteger(value)) n = value;
+  else if (typeof value === 'string' && /^[0-9]+$/.test(value.trim())) n = Number(value.trim());
+  if (n === null || !Number.isFinite(n) || n < 1 || n > 100000) return null;
+  return n;
+}
+/* First-superadmin bootstrap secret (audit 2026-12-22, HIGH): setup is
+   fail-closed. It only works while no superadmin exists AND the caller
+   presents SUPERADMIN_BOOTSTRAP_SECRET from server env (min 32 chars).
+   Compared via hashes in constant time; never logged. Once an admin
+   exists, setup is permanently disabled regardless of the secret. */
+const BOOTSTRAP_MIN_LEN = 32;
+function bootstrapConfigured() {
+  const s = process.env.SUPERADMIN_BOOTSTRAP_SECRET;
+  return typeof s === 'string' && s.length >= BOOTSTRAP_MIN_LEN;
+}
+function bootstrapSecretOk(provided) {
+  if (!bootstrapConfigured() || typeof provided !== 'string' || !provided) return false;
+  const a = crypto.createHash('sha256').update(provided).digest();
+  const b = crypto.createHash('sha256').update(process.env.SUPERADMIN_BOOTSTRAP_SECRET).digest();
+  return crypto.timingSafeEqual(a, b);
+}
 const SESSION_ABSOLUTE_MS = 7 * 24 * 3600 * 1000; // hard expiry
 const SESSION_IDLE_MS = 12 * 3600 * 1000;          // inactivity timeout
 function signToken(payload) {
@@ -522,7 +550,11 @@ async function api(req, res, url) {
   }
   if (p === '/api/order' && method === 'POST') {
     const { slug, code, items, note, deviceId, expectedPrices, confirmChanges } = body;
-    const idemKey = /^[A-Za-z0-9_-]{8,80}$/.test(String(body.idempotencyKey || '')) ? String(body.idempotencyKey) : null;
+    // Idempotency key is REQUIRED (audit 2026-12-22): without it a retry or
+    // double-tap could create a second order and decrement stock twice.
+    const idemKey = typeof body.idempotencyKey === 'string' && /^[A-Za-z0-9_-]{8,80}$/.test(body.idempotencyKey)
+      ? body.idempotencyKey : null;
+    if (!idemKey) return sendJson(res, 400, { error: 'Order could not be placed safely. Please refresh the menu and try again.' });
     if (!Array.isArray(items) || !items.length || items.length > 20) return sendJson(res, 400, { error: 'Cart is empty or too large (max 20 different items)' });
     if (typeof slug !== 'string' || typeof code !== 'string' || slug.length > 60 || code.length > 40) return sendJson(res, 400, { error: 'Invalid table link' });
     if (!(await rateLimit('order-ip:' + clientIp(req), 60, 600))) return sendJson(res, 429, { error: 'Too many orders in a short time. Please wait a few minutes.' });
@@ -534,10 +566,8 @@ async function api(req, res, url) {
         const t = (await q(`SELECT * FROM ${S}dining_tables WHERE restaurant_id=$1 AND code=$2`, [r.id, code]))[0];
         if (!t) throw { code: 404, msg: 'Table not found' };
         // Idempotency: same key = same order, no double stock decrement.
-        if (idemKey) {
-          const prev = (await q(`SELECT * FROM ${S}orders WHERE restaurant_id=$1 AND idempotency_key=$2`, [r.id, idemKey]))[0];
-          if (prev) return { orderId: prev.id, total: prev.total, tableLabel: prev.table_label, statusToken: orderStatusToken(prev.id), duplicate: true };
-        }
+        const prev = (await q(`SELECT * FROM ${S}orders WHERE restaurant_id=$1 AND idempotency_key=$2`, [r.id, idemKey]))[0];
+        if (prev) return { orderId: prev.id, total: prev.total, tableLabel: prev.table_label, statusToken: orderStatusToken(prev.id), duplicate: true };
         // Layered server-side rate limits: IP (above) + restaurant + table + device.
         if (!(await rateLimit('order-rest:' + r.id, 120, 600))) throw { code: 429, msg: 'Restaurant is receiving too many orders right now. Please ask our staff.' };
         if (!(await rateLimit('order-table:' + t.id, 15, 600))) throw { code: 429, msg: 'Too many orders from this table. Please wait a few minutes.' };
@@ -590,6 +620,12 @@ async function api(req, res, url) {
             };
           }
         }
+        // Concurrent duplicate: menu rows were locked FOR UPDATE above, so a
+        // twin request with the same key has now either committed (visible
+        // here) or will hit the unique index on insert (handled below).
+        // Either way stock is decremented exactly once.
+        const prev2 = (await q(`SELECT * FROM ${S}orders WHERE restaurant_id=$1 AND idempotency_key=$2`, [r.id, idemKey]))[0];
+        if (prev2) return { orderId: prev2.id, total: prev2.total, tableLabel: prev2.table_label, statusToken: orderStatusToken(prev2.id), duplicate: true };
         let soldOutCrossing = false;
         for (const { item, qty } of fetched) {
           await q(`UPDATE ${S}menu_items SET stock=stock-$1 WHERE id=$2`, [qty, item.id]);
@@ -613,6 +649,18 @@ async function api(req, res, url) {
       return sendJson(res, 200, result);
     } catch (e) {
       if (e && e.msg) return sendJson(res, e.code || 400, { error: e.msg, ...(e.needsConfirm ? { needsConfirm: true, changes: e.changes } : {}) });
+      // Unique-index race lost: the twin request committed first and this
+      // transaction (incl. stock decrement) rolled back. Return the
+      // original order instead of a 500.
+      const isUniqueConflict = e && (e.code === '23505' || /UNIQUE constraint failed/i.test(String(e.message || '')));
+      if (isUniqueConflict) {
+        try {
+          const prev = (await query(
+            `SELECT o.* FROM ${S}orders o JOIN ${S}restaurants r ON r.id=o.restaurant_id
+             WHERE r.slug=$1 AND o.idempotency_key=$2`, [slug, idemKey]))[0];
+          if (prev) return sendJson(res, 200, { orderId: prev.id, total: prev.total, tableLabel: prev.table_label, statusToken: orderStatusToken(prev.id), duplicate: true });
+        } catch { /* fall through to generic error */ }
+      }
       console.error(e); return sendJson(res, 500, { error: 'Could not place order. Please try again.' });
     }
   }
@@ -796,7 +844,9 @@ async function api(req, res, url) {
     }
     if (p === '/api/owner/menu/save' && method === 'POST') {
       const { id, name, price, photoUrl, stock, category, veg } = body;
-      if (!name || !(parseInt(price) > 0) || parseInt(price) > 100000) return sendJson(res, 400, { error: 'Item name and a valid price (max ₹1,00,000) are required' });
+      const priceRs = strictPrice(price);
+      if (!name) return sendJson(res, 400, { error: 'Item name is required' });
+      if (priceRs === null) return sendJson(res, 400, { error: 'Price sahi dalo — pura number rupees me, jaise 199. Decimal (199.50), letter ya ₹ sign mat dalo. Price ₹1 se ₹1,00,000 ke beech rakho.' });
       if (String(name).length > 120 || String(category || '').length > 60) return sendJson(res, 400, { error: 'Item name or category is too long' });
       if (!(await rateLimit('menu-save:' + rid, 120, 3600))) return sendJson(res, 429, { error: 'Too many changes. Thoda ruk kar try karo.' });
       const pProblem = photoProblem(photoUrl);
@@ -805,11 +855,11 @@ async function api(req, res, url) {
         const before = (await query(`SELECT price,name FROM ${S}menu_items WHERE id=$1 AND restaurant_id=$2`, [id, rid]))[0];
         if (!before) return sendJson(res, 404, { error: 'Item not found' });
         await query(`UPDATE ${S}menu_items SET name=$1,price=$2,photo_url=$3,stock=$4,category=$5,veg=$6 WHERE id=$7 AND restaurant_id=$8`,
-          [name, parseInt(price), photoUrl || '', Math.max(0, Math.min(100000, parseInt(stock) || 0)), category || 'Main Course', veg ? 1 : 0, id, rid]);
-        if (Number(before.price) !== parseInt(price)) await logEvent(req, 'menu_price_changed', auth, `${before.name}: ${before.price} -> ${parseInt(price)}`, rid);
+          [name, priceRs, photoUrl || '', Math.max(0, Math.min(100000, parseInt(stock) || 0)), category || 'Main Course', veg ? 1 : 0, id, rid]);
+        if (Number(before.price) !== priceRs) await logEvent(req, 'menu_price_changed', auth, `${before.name}: ${before.price} -> ${priceRs}`, rid);
       } else {
         await query(`INSERT INTO ${S}menu_items (restaurant_id,name,price,photo_url,stock,category,veg) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-          [rid, name, parseInt(price), photoUrl || '', Math.max(0, Math.min(100000, parseInt(stock) || 0)), category || 'Main Course', veg ? 1 : 0]);
+          [rid, name, priceRs, photoUrl || '', Math.max(0, Math.min(100000, parseInt(stock) || 0)), category || 'Main Course', veg ? 1 : 0]);
       }
       const snap = await publishMenu(rid); // publish new versioned menu JSON
       return sendJson(res, 200, { ok: true, menuVersion: snap ? snap.version : null });
@@ -966,9 +1016,36 @@ async function api(req, res, url) {
   /* ---- super admin ---- */
   if (p === '/api/superadmin/status' && method === 'GET') {
     const rows = await query(`SELECT id FROM ${S}super_admins LIMIT 1`);
-    return sendJson(res, 200, { setupNeeded: !rows[0], loggedIn: !!(auth && auth.role === 'superadmin') });
+    return sendJson(res, 200, {
+      setupNeeded: !rows[0],
+      // Setup is only possible with the server-env bootstrap secret; the UI
+      // uses this to show the secret field or a "setup disabled" message.
+      bootstrapConfigured: bootstrapConfigured(),
+      loggedIn: !!(auth && auth.role === 'superadmin'),
+    });
   }
   if (p === '/api/superadmin/setup' && method === 'POST') {
+    // Fail-closed bootstrap (audit HIGH): an existing admin permanently
+    // disables setup; with no admin, setup still requires the one-time
+    // bootstrap secret from server env. Every attempt is audit-logged
+    // (never the secret itself).
+    if (!(await rateLimit('superadmin-setup:' + clientIp(req), 10, 600))) {
+      await logEvent(req, 'superadmin_setup_rate_limited', { role: 'superadmin', username: String(body.username || '').slice(0, 40) });
+      return sendJson(res, 429, { error: 'Too many setup attempts. Thoda ruk kar try karo.' });
+    }
+    const existing = (await query(`SELECT id FROM ${S}super_admins LIMIT 1`))[0];
+    if (existing) {
+      await logEvent(req, 'superadmin_setup_denied', { role: 'superadmin', username: String(body.username || '').slice(0, 40) }, 'admin already exists');
+      return sendJson(res, 409, { error: 'Super admin account already exists. Please log in.' });
+    }
+    if (!bootstrapConfigured()) {
+      await logEvent(req, 'superadmin_setup_disabled', { role: 'superadmin', username: String(body.username || '').slice(0, 40) }, 'bootstrap secret not configured');
+      return sendJson(res, 503, { error: 'Super admin setup is disabled. Server par SUPERADMIN_BOOTSTRAP_SECRET set karo (docs/SECURITY-OPERATIONS.md dekho), phir try karo.' });
+    }
+    if (!bootstrapSecretOk(body.bootstrapSecret)) {
+      await logEvent(req, 'superadmin_setup_denied', { role: 'superadmin', username: String(body.username || '').slice(0, 40) }, 'bad bootstrap secret');
+      return sendJson(res, 403, { error: 'Bootstrap secret galat hai. Setup nahi hua.' });
+    }
     if (!body.username || String(body.username).length > 40) return sendJson(res, 400, { error: 'Username required' });
     const sProblem = passwordProblem(body.password, 10, [body.username]);
     if (sProblem) return sendJson(res, 400, { error: sProblem });

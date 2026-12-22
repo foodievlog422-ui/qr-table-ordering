@@ -74,7 +74,9 @@ async function customerPage(slug, code) {
         if (data.items.some((i) => i.id === Number(id)) && Number(qty) > 0) cart.set(Number(id), Math.min(20, Number(qty)));
       }
       cartNote = String(saved.note || '');
-      idemKey = saved.key || null;
+      // Server now requires a valid key; a stale/tampered saved key is
+      // dropped so saveCart() mints a fresh valid one before ordering.
+      idemKey = typeof saved.key === 'string' && /^[A-Za-z0-9_-]{8,80}$/.test(saved.key) ? saved.key : null;
     }
   } catch {}
   const cartSig = () => [...cart].sort((a, b) => a[0] - b[0]).map(([id, q]) => id + 'x' + q).join(',');

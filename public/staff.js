@@ -228,7 +228,7 @@ async function ownerTab(tab) {
     <div class="panel"><div class="panelhead"><h2>Add / edit item</h2></div><div id="err"></div>
       <input type="hidden" id="itemId">
       <label>Item name</label><input id="name">
-      <div class="row"><div style="flex:1"><label>Price (₹)</label><input id="price" type="number"></div>
+      <div class="row"><div style="flex:1"><label>Price (₹, pura number jaise 199)</label><input id="price" type="number" min="1" max="100000" step="1" inputmode="numeric"></div>
       <div style="flex:1"><label>Quantity / stock</label><input id="stock" type="number" value="50"></div></div>
       <div class="row"><div style="flex:1"><label>Category</label><input id="category" value="Main Course"></div>
       <div style="flex:1"><label>Type</label><select id="veg"><option value="1">Veg</option><option value="0">Non-veg</option></select></div></div>
@@ -447,13 +447,19 @@ async function kitchenPage() {
 async function superPage() {
   const st = await api('/api/superadmin/status');
   if (st.setupNeeded) {
+    if (!st.bootstrapConfigured) {
+      app.innerHTML = authShell('Super Admin setup disabled', 'System owner only', `
+        <div class="error">Setup abhi band hai. Pehle Vercel me <strong>SUPERADMIN_BOOTSTRAP_SECRET</strong> env var set karo (kam se kam 32 characters ka lamba random secret), redeploy karo, phir yahan setup karo. Detail: docs/SECURITY-OPERATIONS.md</div>`);
+      return;
+    }
     app.innerHTML = authShell('Create your Super Admin account', 'One-time setup — system owner only', `
-      <p class="muted" style="margin-bottom:12px">This can be done only once. Do it now, before sharing any link.</p><div id="err"></div>
+      <p class="muted" style="margin-bottom:12px">This can be done only once. Bootstrap secret wahi dalo jo server (Vercel env) me set kiya tha. Setup ke baad woh secret env se hata dena.</p><div id="err"></div>
+      <label>Bootstrap secret</label><input id="bootstrapSecret" type="password" autocomplete="off">
       <label>Username</label><input id="username">
       <label>Password (10+ characters, bada+chhota letter aur number)</label><input id="password" type="password">
       <button class="btn" id="go" style="width:100%;padding:14px">Create account</button>`);
     document.getElementById('go').onclick = async () => {
-      try { await api('/api/superadmin/setup', { username: v('username'), password: v('password') }); route(); }
+      try { await api('/api/superadmin/setup', { bootstrapSecret: v('bootstrapSecret'), username: v('username'), password: v('password') }); route(); }
       catch (e) { document.getElementById('err').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
     };
     return;

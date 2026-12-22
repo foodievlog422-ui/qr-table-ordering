@@ -8,7 +8,7 @@ let ownerGo = null; // switch owner bottom-nav tab (set by ownerPage)
 let cleanups = [];
 function onCleanup(fn) { cleanups.push(fn); }
 function runCleanups() { const list = cleanups; cleanups = []; list.forEach((fn) => { try { fn(); } catch {} }); }
-const ASSET_V = '20261222e';
+const ASSET_V = '20261222f';
 function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg; el.classList.remove('hidden');
