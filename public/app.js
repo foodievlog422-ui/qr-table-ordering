@@ -3,6 +3,8 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const rs = (n) => '₹' + Number(n || 0).toLocaleString('en-IN');
 const fmtTime = (t) => { try { return new Date(t).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }); } catch { return t; } };
 let pollTimer = null;
+let ownerMe = null; // logged-in owner info for the Profile tab
+let ownerGo = null; // switch owner bottom-nav tab (set by ownerPage)
 function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -425,35 +427,75 @@ async function ownerPage() {
     return;
   }
   const r = me.restaurant;
-  const navItems = [['overview', '▦ Overview'], ['orders', '▤ Orders'], ['menu', '☷ Menu management'], ['tables', '▦ Tables & QR codes'], ['kitchen', '♙ Kitchen staff']];
-  app.innerHTML = shell({
-    restLabel: r.name + ' · Owner',
-    nav: navItems.map(([t, label], i) => `<button class="nav ${i === 0 ? 'active' : ''}" data-tab="${t}">${label}</button>`).join(''),
-    profileName: r.owner_name || 'Restaurant Owner', profileSub: 'Owner account',
-    crumb: 'Owner', title: 'Overview', sub: "Here's what's happening at your restaurant.",
-    right: '<button class="btn secondary small" id="logout">Logout</button>',
-    body: `
-    ${!r.active ? `<div class="error">Your subscription is not active yet, so customers cannot place orders. Monthly price: ${rs(r.monthly_price)}${r.paid_until ? ' · Paid until ' + esc(String(r.paid_until).slice(0, 10)) : ''}. Please contact us to activate.</div>`
-      : `<div class="ok-msg">Subscription active · ${rs(r.monthly_price)}/month${r.paid_until ? ' · Paid until ' + esc(String(r.paid_until).slice(0, 10)) : ''}</div>`}
-    <div class="tabs" id="mobileTabs">${navItems.map(([t, label], i) => `<button data-tab="${t}" class="${i === 0 ? 'on' : ''}">${label.replace(/^\S+ /, '')}</button>`).join('')}</div>
-    <div id="tabBody"></div>`,
-  });
-  document.getElementById('logout').onclick = async () => { await api('/api/logout', {}); route(); };
-  const allTabBtns = app.querySelectorAll('[data-tab]');
-  const titles = { overview: ['Overview', "Here's what's happening at your restaurant."], orders: ['Orders', 'All orders from your tables.'], menu: ['Menu management', 'Items, prices, photos and stock.'], tables: ['Tables & QR codes', 'Each table has its own QR code and customer ordering link.'], kitchen: ['Kitchen staff', 'Create individual credentials for kitchen team members.'] };
-  allTabBtns.forEach((b) => b.onclick = () => {
-    allTabBtns.forEach((x) => { x.classList.toggle('active', x.dataset.tab === b.dataset.tab); x.classList.toggle('on', x.dataset.tab === b.dataset.tab); });
-    const h = app.querySelector('.main .top h1'), sub = app.querySelector('.main .top p');
-    if (h) h.textContent = titles[b.dataset.tab][0];
-    if (sub) sub.textContent = titles[b.dataset.tab][1];
-    stopPoll(); ownerTab(b.dataset.tab);
-  });
-  ownerTab('overview');
+  ownerMe = me;
+  // Simple phone-first owner dashboard: bottom nav with Items / Tables / Profile.
+  // Overview, Orders and Kitchen-staff management live inside Profile.
+  app.innerHTML = `
+  <div class="topbar"><div class="wrap" style="max-width:860px">${brand}
+    <div style="text-align:right"><strong>${esc(r.name)}</strong><div class="sub">Owner panel</div></div></div></div>
+  <div class="wrap owner-wrap fade">
+    ${!r.active ? `<div class="error">Your subscription is not active yet, so customers cannot place orders. Monthly price: ${rs(r.monthly_price)}${r.paid_until ? ' \u00b7 Paid until ' + esc(String(r.paid_until).slice(0, 10)) : ''}. Please contact customer support to activate.</div>`
+      : `<div class="ok-msg">Subscription active \u00b7 ${rs(r.monthly_price)}/month${r.paid_until ? ' \u00b7 Paid until ' + esc(String(r.paid_until).slice(0, 10)) : ''}</div>`}
+    <h1 id="ownerTitle" style="font-size:21px;font-weight:850;margin:14px 0 4px">Items</h1>
+    <p class="muted" id="ownerSub" style="margin-bottom:14px">Items, prices, photos and stock.</p>
+    <div id="tabBody"></div>
+  </div>
+  <nav class="bottom-nav" aria-label="Owner">
+    <button data-tab="menu" class="on"><i>\u2637</i>Items</button>
+    <button data-tab="tables"><i>\u25a6</i>Tables</button>
+    <button data-tab="profile"><i>\u25ce</i>Profile</button>
+  </nav>`;
+  const titles = {
+    menu: ['Items', 'Items, prices, photos and stock.'],
+    tables: ['Tables', 'Add tables, download QR codes, edit table names. Renaming never changes the QR.'],
+    profile: ['Profile', 'Account, orders, kitchen and support.'],
+    overview: ['Overview', "Here's what's happening at your restaurant."],
+    orders: ['Orders', 'All orders from your tables.'],
+    kitchen: ['Kitchen staff', 'Create individual credentials for kitchen team members.'],
+  };
+  ownerGo = (tab) => {
+    const navTab = ['menu', 'tables'].includes(tab) ? tab : 'profile';
+    app.querySelectorAll('.bottom-nav [data-tab]').forEach((x) => x.classList.toggle('on', x.dataset.tab === navTab));
+    document.getElementById('ownerTitle').textContent = titles[tab][0];
+    document.getElementById('ownerSub').textContent = titles[tab][1];
+    stopPoll(); ownerTab(tab);
+    window.scrollTo({ top: 0 });
+  };
+  app.querySelectorAll('.bottom-nav [data-tab]').forEach((b) => b.onclick = () => ownerGo(b.dataset.tab));
+  ownerGo('menu');
 }
 
 async function ownerTab(tab) {
   const box = document.getElementById('tabBody');
   box.innerHTML = '<div class="loading"><div class="spinner"></div></div>';
+  const backBtn = '<button class="btn secondary small" data-back style="margin-bottom:12px">← Profile</button>';
+  const wireBack = () => { const b = box.querySelector('[data-back]'); if (b) b.onclick = () => ownerGo('profile'); };
+  if (tab === 'profile') {
+    const r = (ownerMe && ownerMe.restaurant) || {};
+    box.innerHTML = `
+    <div class="panel">
+      <div class="spread"><div><h2 style="font-size:18px">${esc(r.name || 'Restaurant')}</h2>
+      <div class="muted">${esc(r.owner_name || 'Restaurant Owner')}${r.mobile ? ' · ' + esc(r.mobile) : ''}</div></div>
+      <span class="badge ${r.active ? 'green' : 'red'}">${r.active ? 'Subscription active' : 'Subscription inactive'}</span></div>
+      <div class="muted" style="margin-top:8px">${rs(r.monthly_price)}/month${r.paid_until ? ' · Paid until ' + esc(String(r.paid_until).slice(0, 10)) : ''}</div>
+    </div>
+    <div class="panel profile-list">
+      <button data-go="orders"><span>▤ Orders</span><span>›</span></button>
+      <button data-go="overview"><span>▦ Overview &amp; stats</span><span>›</span></button>
+      <a href="/kitchen"><span>♙ Kitchen Login</span><span>›</span></a>
+      <button data-go="kitchen"><span>♙ Kitchen staff logins</span><span>›</span></button>
+      <button id="supportBtn"><span>☎ Contact Customer Support</span><span>›</span></button>
+      <div id="supportBox" class="hidden" style="padding:12px 4px">
+        <p class="muted">Koi dikkat ho — subscription activate/renew, QR ya order ki problem — to Tableflow customer support se sampark karo. Support ka number/email yahan jald add hoga; tab tak jis number se aapne Tableflow liya tha, usi par message kar dein.</p>
+      </div>
+      <button id="logoutBtn" class="danger-text"><span>⎋ Logout</span><span>›</span></button>
+    </div>`;
+    box.querySelectorAll('[data-go]').forEach((b) => b.onclick = () => ownerGo(b.dataset.go));
+    document.getElementById('supportBtn').onclick = () => document.getElementById('supportBox').classList.toggle('hidden');
+    document.getElementById('logoutBtn').onclick = async () => { await api('/api/logout', {}); ownerMe = null; route(); };
+    box.insertAdjacentHTML('beforeend', await securityPanelHtml());
+    wireSecurityPanel();
+  }
   if (tab === 'overview') {
     const [{ orders }, { items }] = await Promise.all([api('/api/owner/orders'), api('/api/owner/menu')]);
     const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
@@ -461,7 +503,7 @@ async function ownerTab(tab) {
     const revenue = todayOrders.filter((o) => o.status !== 'Rejected').reduce((sum, o) => sum + Number(o.total), 0);
     const avg = todayOrders.length ? Math.round(revenue / todayOrders.length) : 0;
     const activeNow = orders.filter((o) => !['Served', 'Rejected'].includes(o.status)).length;
-    box.innerHTML = `
+    box.innerHTML = backBtn + `
     <div class="stats">
       <div class="stat"><small>Today's orders</small><strong>${todayOrders.length}</strong><span class="trend">Live overview</span></div>
       <div class="stat"><small>Today's revenue</small><strong>${rs(revenue)}</strong><span class="trend">Excluding rejected</span></div>
@@ -485,17 +527,15 @@ async function ownerTab(tab) {
     </div>`;
     box.insertAdjacentHTML('beforeend', await securityPanelHtml());
     wireSecurityPanel();
-    box.querySelectorAll('[data-go]').forEach((b) => b.onclick = () => {
-      const target = app.querySelector(`.sidebar [data-tab="${b.dataset.go}"]`) || app.querySelector(`[data-tab="${b.dataset.go}"]`);
-      if (target) target.click();
-    });
+    wireBack();
+    box.querySelectorAll('[data-go]').forEach((b) => b.onclick = () => ownerGo(b.dataset.go));
   }
   if (tab === 'orders') {
     const render = async () => {
       const { orders } = await api('/api/owner/orders');
-      box.innerHTML = orders.length ? '<div class="orders-grid">' + orders.map((o) => orderCard(o)).join('') + '</div>' : '<div class="empty">No orders yet.</div>';
+      box.innerHTML = backBtn + (orders.length ? '<div class="orders-grid">' + orders.map((o) => orderCard(o)).join('') + '</div>' : '<div class="empty">No orders yet.</div>'); wireBack();
     };
-    await render(); startPoll(render, 6000);
+    await render(); wireBack(); startPoll(render, 6000);
   }
   if (tab === 'menu') {
     const { items } = await api('/api/owner/menu');
@@ -563,12 +603,13 @@ async function ownerTab(tab) {
     <div class="panel"><div class="panelhead"><h2>Add table</h2></div><div class="row"><input id="newTable" placeholder="Table 7 / Window Seat" style="flex:1;margin:0">
       <button class="btn" id="addTable">Add</button></div></div>
     <div class="cards">${tables.map((t) => `<div class="mini" style="text-align:center">
-      <h3>${esc(t.label)}</h3>
       <img class="qr-img" src="${t.qr}" alt="QR for ${esc(t.label)}">
-      <div class="muted" style="word-break:break-all">${esc(t.link)}</div>
+      <label style="text-align:left">Table name</label>
+      <div class="row" style="flex-wrap:nowrap"><input data-tname="${t.id}" value="${esc(t.label)}" style="margin:0;flex:1;min-width:0">
+        <button class="btn secondary small" data-rename="${t.id}">Save name</button></div>
+      <div class="muted" style="word-break:break-all;margin-top:8px">${esc(t.link)}</div>
       <div class="row" style="justify-content:center;margin-top:10px">
         <a class="btn small" href="${t.qr}" download="${esc(t.label)}-QR.png">Download QR</a>
-        <button class="btn secondary small" data-rename="${t.id}">Rename</button>
         <button class="btn secondary small" data-regen="${t.id}">New QR code</button>
         <button class="btn danger small" data-delt="${t.id}">Delete</button>
       </div></div>`).join('')}</div>`;
@@ -576,11 +617,15 @@ async function ownerTab(tab) {
       try { await api('/api/owner/tables/save', { label: v('newTable') }); ownerTab('tables'); }
       catch (e) { toast(e.message); }
     };
-    box.querySelectorAll('[data-rename]').forEach((b) => b.onclick = async () => {
-      const label = prompt('New table name (QR code will stay the same):');
-      if (!label) return;
-      await api('/api/owner/tables/save', { id: Number(b.dataset.rename), label }); ownerTab('tables');
-    });
+    box.querySelectorAll('[data-rename]').forEach((b) => b.onclick = () => withBusy(b, async () => {
+      // Rename only changes the display label; the permanent table code and
+      // printed QR link stay exactly the same (server keeps code on rename).
+      const input = box.querySelector(`[data-tname="${b.dataset.rename}"]`);
+      const label = input ? input.value.trim() : '';
+      if (!label) return toast('Table name khaali nahi ho sakta');
+      try { await api('/api/owner/tables/save', { id: Number(b.dataset.rename), label }); toast('Table name saved — QR wahi purana chalega'); ownerTab('tables'); }
+      catch (e) { toast(e.message); }
+    }));
     box.querySelectorAll('[data-regen]').forEach((b) => b.onclick = async () => {
       if (!confirm('Naya QR code banega aur purana printed QR turant band ho jayega. Naya QR print karke table par lagana padega. Pakka?')) return;
       try { const out = await api('/api/owner/tables/regenerate', { id: Number(b.dataset.regen) }); toast(out.note); ownerTab('tables'); }
@@ -593,7 +638,7 @@ async function ownerTab(tab) {
   }
   if (tab === 'kitchen') {
     const { users } = await api('/api/owner/kitchen-users');
-    box.innerHTML = `
+    box.innerHTML = backBtn + `
     <div class="panel"><div class="panelhead"><h2>Create kitchen login</h2></div><div id="err"></div>
       <label>Username</label><input id="kuser">
       <label>Password (8+ characters, bada+chhota letter aur number)</label><input id="kpass">
@@ -604,6 +649,7 @@ async function ownerTab(tab) {
       <td><span class="row"><button class="btn secondary small" data-togglek="${u.id}">${Number(u.is_active) ? 'Suspend' : 'Activate'}</button><button class="btn secondary small" data-reset="${u.id}">Reset password</button>
       <button class="btn danger small" data-delk="${u.id}">Delete</button></span></td></tr>`).join('')}</table></div>`
     : '<p class="muted">No kitchen logins yet.</p>'}</div>`;
+    wireBack();
     document.getElementById('addK').onclick = async () => {
       try { await api('/api/owner/kitchen-users/save', { username: v('kuser'), password: v('kpass') }); toast('Kitchen login created'); ownerTab('kitchen'); }
       catch (e) { document.getElementById('err').innerHTML = `<div class="error">${esc(e.message)}</div>`; }
